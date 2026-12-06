@@ -11,11 +11,24 @@ if {![file exists $prj_file]} {
 } else {
     open_project $prj_file
 }
-# Older generated projects predate the HDMI modules. Keep their fileset current.
-set obsolete [get_files -quiet */hdmi_tx.v]
-if {[llength $obsolete]} {remove_files $obsolete}
-foreach src [concat [glob [file join $fpga_dir rtl video hdmi_*.v]] [glob [file join $fpga_dir rtl video dvi *.v]]] {
-    if {![llength [get_files -quiet $src]]} { add_files -norecurse -fileset sources_1 $src }
+
+# Keep source list synchronized with fpga/rtl
+set rtl_dir [file join $fpga_dir rtl]
+set desired_files [list]
+foreach sub {top ov5640 scale warp video video/dvi fifo eth eth/arp eth/gmii_to_rgmii eth/udp} {
+    foreach f [lsort [glob -nocomplain -directory [file join $rtl_dir $sub] *.v]] {
+        lappend desired_files [file normalize $f]
+    }
+}
+foreach existing [get_files -quiet -of_objects [get_filesets sources_1] *.v] {
+    if {[lsearch -exact $desired_files [file normalize $existing]] < 0} {
+        remove_files $existing
+    }
+}
+foreach f $desired_files {
+    if {![llength [get_files -quiet $f]]} {
+        add_files -norecurse -fileset sources_1 $f
+    }
 }
 update_compile_order -fileset sources_1
 
@@ -23,6 +36,7 @@ update_compile_order -fileset sources_1
 set mig_dir [get_property IP_OUTPUT_DIR [get_ips mig_7series_0]]
 file mkdir $mig_dir
 file copy -force [file join $fpga_dir ip mig_7series_0 mig_a.prj] $mig_dir
+
 reset_run synth_1
 launch_runs synth_1 -jobs 4
 wait_on_run synth_1
@@ -40,6 +54,7 @@ open_run impl_1
 set dir [get_property DIRECTORY [get_runs impl_1]]
 write_debug_probes -force [file join $dir ov5640_zoom_udp_top.ltx]
 report_timing_summary -report_unconstrained -file [file join $dir timing_review.rpt]
+report_utilization -file [file join $dir utilization_review.rpt]
 report_cdc -details -file [file join $dir cdc_review.rpt]
-puts "BITSTREAM_GENERATED: [file join $dir ov5640_zoom_udp_top.bit] (review timing before use)"
+puts "BITSTREAM_GENERATED: [file join $dir ov5640_zoom_udp_top.bit]"
 close_project

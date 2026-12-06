@@ -2,25 +2,28 @@
 `default_nettype none
 
 // Module: ov5640_zoom_udp_top
-// Description: Fused OV5640 RGB565 capture -> DDR3 frame buffer -> real-time
-//              bilinear scaler (live UDP resolution control) -> RGMII UDP top level.
+// Description: Unified OV5640 RGB565 capture -> DDR3 tile triple-buffer ->
+//              single 2D affine warp engine (arbitrary-angle rotation +
+//              stepless bilinear zoom) driving HDMI_B (1024x768@60Hz) and
+//              GE0 RGMII UDP ("ZRGB" RGB888 / "Z565" RGB565) with independent
+//              per-output affine parameters and live UDP control.
 module ov5640_zoom_udp_top #(
-    parameter [47:0]  BOARD_MAC     = 48'h00_11_22_33_44_55,
-    parameter [31:0]  BOARD_IP      = {8'd192, 8'd168, 8'd1, 8'd10},
-    parameter [47:0]  DES_MAC       = 48'hff_ff_ff_ff_ff_ff,
-    parameter [31:0]  DES_IP        = {8'd192, 8'd168, 8'd1, 8'd102},
-    parameter integer IN_WIDTH      = 640,
-    parameter integer IN_HEIGHT     = 480,
-    parameter [11:0]  DEFAULT_OUT_W = 12'd640,
-    parameter [11:0]  DEFAULT_OUT_H = 12'd480,
-    parameter integer DDR_FIFO_DEPTH = 2048,
+    parameter [47:0]  BOARD_MAC      = 48'h00_11_22_33_44_55,
+    parameter [31:0]  BOARD_IP       = {8'd192, 8'd168, 8'd1, 8'd10},
+    parameter [47:0]  DES_MAC        = 48'hff_ff_ff_ff_ff_ff,
+    parameter [31:0]  DES_IP         = {8'd192, 8'd168, 8'd1, 8'd102},
+    parameter integer IN_WIDTH       = 640,
+    parameter integer IN_HEIGHT      = 480,
+    parameter integer HDMI_WIDTH     = 1024,
+    parameter integer HDMI_HEIGHT    = 768,
+    parameter [11:0]  DEFAULT_UDP_W  = 12'd640,
+    parameter [11:0]  DEFAULT_UDP_H  = 12'd480,
     parameter integer TX_FIFO_DEPTH  = 1024
 ) (
     input  wire        sys_clk,
-    output wire [3:0] tmds_p,tmds_n,
     input  wire        sys_rst_n,
 
-    // RGMII PHY interface.
+    // RGMII PHY interface (GE0)
     input  wire        eth_rxc,
     input  wire        eth_rx_ctl,
     input  wire [3:0]  eth_rxd,
@@ -29,7 +32,11 @@ module ov5640_zoom_udp_top #(
     output wire [3:0]  eth_txd,
     output wire        eth_rst_n,
 
-    // OV5640 8-bit DVP interface (external 24 MHz XVCLK on board).
+    // HDMI_B direct TMDS outputs
+    output wire [3:0]  tmds_p,
+    output wire [3:0]  tmds_n,
+
+    // OV5640 8-bit DVP interface (24 MHz XVCLK on board)
     input  wire        cam_pclk,
     input  wire        cam_vsync,
     input  wire        cam_href,
@@ -39,7 +46,7 @@ module ov5640_zoom_udp_top #(
     output wire        cam_scl,
     inout  wire        cam_sda,
 
-    // Physical 32-bit DDR3 interface (two x16 NT5CB128M16FP devices).
+    // Physical 32-bit DDR3 interface (dual x16 NT5CB128M16FP)
     inout  wire [31:0] ddr3_dq,
     inout  wire [3:0]  ddr3_dqs_n,
     inout  wire [3:0]  ddr3_dqs_p,
@@ -57,19 +64,17 @@ module ov5640_zoom_udp_top #(
     output wire [0:0]  ddr3_odt
 );
 
-    localparam integer ADDR_WIDTH        = 28;
-    localparam integer DDR3_DATA_WIDTH   = 256;
-    localparam integer DDR_COUNT_WIDTH   = $clog2(DDR_FIFO_DEPTH + 1);
-    localparam integer TX_COUNT_WIDTH    = $clog2(TX_FIFO_DEPTH + 1);
-    localparam [12:0]  TOTAL_H_PIXEL     = 13'd1896;
-    localparam [12:0]  TOTAL_V_PIXEL     = 13'd984;
+    localparam integer ADDR_WIDTH     = 28;
+    localparam integer TX_COUNT_WIDTH = $clog2(TX_FIFO_DEPTH + 1);
+    localparam [12:0]  TOTAL_H_PIXEL  = 13'd1896;
+    localparam [12:0]  TOTAL_V_PIXEL  = 13'd984;
 
     wire clk_50m;
     wire clk_200m;
     wire locked;
     wire rst_n = sys_rst_n && locked;
 
-    // SCCB / OV5640 configuration signals.
+    // SCCB / OV5640 configuration
     wire        i2c_dri_clk;
     wire        i2c_done;
     wire [7:0]  i2c_data_r;
@@ -78,13 +83,19 @@ module ov5640_zoom_udp_top #(
     wire        i2c_rh_wl;
     wire        cam_init_done;
 
-    // Ethernet / UDP signals.
+    // Ethernet / UDP signals
     wire        eth_rx_clk;
     wire        eth_tx_clk;
     wire        transfer_flag;
-    wire [11:0] cfg_out_w_eth;
-    wire [11:0] cfg_out_h_eth;
-    wire        cfg_update_toggle;
+    wire [11:0] sz_out_w_eth, sz_out_h_eth;
+    wire        sz_update_tog;
+    wire [1:0]  af_target_mask_eth;
+    wire        af_fmt_rgb565_eth;
+    wire [11:0] af_out_w_eth, af_out_h_eth;
+    wire signed [23:0] af_a_eth, af_b_eth, af_c_eth, af_d_eth;
+    wire signed [15:0] af_cx_eth, af_cy_eth;
+    wire        af_update_tog;
+
     wire        udp_tx_start_en;
     wire [7:0]  udp_tx_data;
     wire [15:0] udp_tx_byte_num;
@@ -95,73 +106,95 @@ module ov5640_zoom_udp_top #(
     wire [7:0]  udp_rec_data;
     wire [15:0] udp_rec_byte_num;
 
-    // Camera capture signals (cam_pclk domain).
-    wire [31:0] capture_data;
-    wire        capture_data_vld;
-    wire        capture_data_ready;
-    wire        capture_start_toggle;
-    wire        capture_done_toggle;
-    wire [31:0] capture_pixel_count_cam;
-    wire        capture_error_cam;
-    wire        capture_busy;
-    wire        capture_release_toggle;
-    wire        capture_release_pulse_cam;
-
-    // DDR3 / scaler / frame manager signals (ui_clk domain).
+    // MIG Native UI signals
     wire        ui_clk;
-    wire        ui_rst_n;
-    wire        ddr_ready;
-    wire        capture_start_pulse_ui;
-    wire        capture_done_pulse_ui;
-    wire        cfg_update_pulse_ui;
-    wire        frame_sent_pulse_ui;
-    wire        write_start;
-    wire        write_stop;
-    wire        read_start;
-    wire [ADDR_WIDTH-1:0] addr_wr_min;
-    wire [ADDR_WIDTH-1:0] addr_wr_max;
-    wire [ADDR_WIDTH-1:0] addr_rd_min;
-    wire [ADDR_WIDTH-1:0] addr_rd_max;
-    wire        ddr_write_done;
-    wire        ddr_read_done;
-    wire [31:0] ddr_dout;
-    wire        ddr_dout_vld;
-    wire        ddr_dout_empty;
-    wire [DDR_COUNT_WIDTH-1:0] ddr_dout_count;
-    wire        ddr_dout_rd_en;
+    wire        ui_clk_sync_rst;
+    wire        init_calib_complete;
+    wire        ui_rst_n = rst_n && init_calib_complete && !ui_clk_sync_rst;
 
-    wire        line_req_valid;
-    wire [11:0] line_req_y;
-    wire        scale_done;
-    wire        scale_start_pulse;
-    wire [11:0] active_out_w_ui;
-    wire [11:0] active_out_h_ui;
-    wire [23:0] scale_pixel_out;
-    wire        scale_pixel_valid;
+    wire [ADDR_WIDTH-1:0] app_addr;
+    wire [2:0]            app_cmd;
+    wire                  app_en;
+    wire [255:0]          app_wdf_data;
+    wire                  app_wdf_end;
+    wire                  app_wdf_wren;
+    wire [255:0]          app_rd_data;
+    wire                  app_rd_data_end;
+    wire                  app_rd_data_valid;
+    wire                  app_rdy;
+    wire                  app_wdf_rdy;
 
-    // Scaled RGB TX async FIFO (ui_clk -> eth_tx_clk).
-    wire [TX_COUNT_WIDTH-1:0] tx_wr_data_count;
-    wire [TX_COUNT_WIDTH-1:0] tx_rd_data_count;
-    wire [23:0] tx_fifo_rdata;
-    wire        tx_fifo_rd_vld;
-    wire        tx_fifo_full;
-    wire        tx_fifo_empty;
-    wire        tx_fifo_rd_en;
+    // Arbiter client buses
+    wire                  hdmi_req, hdmi_grant, hdmi_rvalid, hdmi_done;
+    wire [ADDR_WIDTH-1:0] hdmi_addr;
+    wire [7:0]            hdmi_len;
+    wire [255:0]          hdmi_rdata;
+
+    wire                  cam_wr_req, cam_wr_grant, cam_wr_valid, cam_wr_ready, cam_wr_done;
+    wire [ADDR_WIDTH-1:0] cam_wr_addr;
+    wire [255:0]          cam_wr_data;
+
+    wire                  udp_rd_req, udp_rd_grant, udp_rd_rvalid, udp_rd_done;
+    wire [ADDR_WIDTH-1:0] udp_rd_addr;
+    wire [8:0]            udp_rd_len;
+    wire [255:0]          udp_rd_rdata;
+
+    wire                  warp_mem_req, warp_mem_is_wr, warp_mem_grant;
+    wire [ADDR_WIDTH-1:0] warp_mem_addr;
+    wire [3:0]            warp_mem_len;
+    wire [255:0]          warp_mem_wdata, warp_mem_rdata;
+    wire                  warp_mem_wvalid, warp_mem_wready, warp_mem_rvalid, warp_mem_done;
+
+    // Triple-buffer, scheduler, and warp engine signals
+    wire        lock_read_bank;
+    wire [1:0]  src_ready_bank, locked_read_bank;
+    wire        src_frame_valid, src_frame_published;
+
+    wire        hdmi_displayed_bank, hdmi_published_bank;
+    reg         hdmi_published_valid;
+
+    wire        warp_start, warp_dst_rgb565, warp_busy, warp_done;
+    wire [1:0]  warp_src_bank;
+    wire [ADDR_WIDTH-1:0] warp_dst_base;
+    wire [15:0] warp_dst_stride;
+    wire [11:0] warp_out_w, warp_out_h;
+    wire signed [23:0] warp_a_q, warp_b_q, warp_c_q, warp_d_q;
+    wire signed [15:0] warp_cx_q, warp_cy_q;
+
+    wire        udp_read_start, udp_frame_ready_tog;
+    wire [11:0] udp_active_w_ui, udp_active_h_ui;
+    wire        udp_active_fmt_565_ui;
+
+    // TX async FIFO (ui_clk -> eth_tx_clk)
+    wire [23:0] tx_fifo_wdata, tx_fifo_rdata;
+    wire        tx_fifo_winc, tx_fifo_full, tx_fifo_empty, tx_fifo_rd_en, tx_fifo_rd_vld;
+    wire [TX_COUNT_WIDTH-1:0] tx_wr_data_count, tx_rd_data_count;
     wire [10:0] tx_fifo_space = TX_FIFO_DEPTH[10:0] - tx_wr_data_count;
 
-    wire        frame_ready_toggle;
-    wire        frame_ready_pulse_eth;
-    wire        frame_sent_toggle;
+    // Cross-domain events
+    wire sz_update_pulse_ui, af_update_pulse_ui;
+    wire frame_ready_pulse_eth, frame_sent_tog, frame_sent_pulse_ui;
 
-    // Multi-flop CDC synchronizers.
+    reg ready_ui;
+    always @(posedge ui_clk or negedge rst_n) begin
+        if (!rst_n) ready_ui <= 1'b0;
+        else        ready_ui <= init_calib_complete && !ui_clk_sync_rst;
+    end
+
     (* ASYNC_REG = "TRUE" *) reg ddr_ready_cam_ff1, ddr_ready_cam_ff2;
-    (* ASYNC_REG = "TRUE" *) reg transfer_cam_ff1,  transfer_cam_ff2;
     (* ASYNC_REG = "TRUE" *) reg init_cam_ff1,      init_cam_ff2;
-    (* ASYNC_REG = "TRUE" *) reg capture_error_ui_ff1, capture_error_ui_ff2;
-    (* ASYNC_REG = "TRUE" *) reg [11:0] cfg_out_w_ui_ff1, cfg_out_w_ui_ff2;
-    (* ASYNC_REG = "TRUE" *) reg [11:0] cfg_out_h_ui_ff1, cfg_out_h_ui_ff2;
-    (* ASYNC_REG = "TRUE" *) reg [11:0] active_out_w_eth_ff1, active_out_w_eth_ff2;
-    (* ASYNC_REG = "TRUE" *) reg [11:0] active_out_h_eth_ff1, active_out_h_eth_ff2;
+
+    (* ASYNC_REG = "TRUE" *) reg        transfer_ui_ff1, transfer_ui_ff2;
+    (* ASYNC_REG = "TRUE" *) reg [11:0] sz_w_ui_ff1, sz_w_ui_ff2, sz_h_ui_ff1, sz_h_ui_ff2;
+    (* ASYNC_REG = "TRUE" *) reg [1:0]  af_mask_ui_ff1, af_mask_ui_ff2;
+    (* ASYNC_REG = "TRUE" *) reg        af_fmt_ui_ff1,  af_fmt_ui_ff2;
+    (* ASYNC_REG = "TRUE" *) reg [11:0] af_w_ui_ff1,    af_w_ui_ff2,   af_h_ui_ff1,  af_h_ui_ff2;
+    (* ASYNC_REG = "TRUE" *) reg signed [23:0] af_a_ui_ff1, af_a_ui_ff2, af_b_ui_ff1, af_b_ui_ff2;
+    (* ASYNC_REG = "TRUE" *) reg signed [23:0] af_c_ui_ff1, af_c_ui_ff2, af_d_ui_ff1, af_d_ui_ff2;
+    (* ASYNC_REG = "TRUE" *) reg signed [15:0] af_cx_ui_ff1, af_cx_ui_ff2, af_cy_ui_ff1, af_cy_ui_ff2;
+
+    (* ASYNC_REG = "TRUE" *) reg [11:0] udp_w_eth_ff1, udp_w_eth_ff2, udp_h_eth_ff1, udp_h_eth_ff2;
+    (* ASYNC_REG = "TRUE" *) reg        udp_fmt_eth_ff1, udp_fmt_eth_ff2;
 
     assign cam_pwdn  = 1'b0;
     assign cam_rst_n = sys_rst_n;
@@ -209,217 +242,331 @@ module ov5640_zoom_udp_top #(
         .dri_clk    (i2c_dri_clk)
     );
 
-    // Synchronize camera domain level enables.
     always @(posedge cam_pclk or negedge rst_n) begin
         if (!rst_n) begin
-            ddr_ready_cam_ff1 <= 1'b0;
-            ddr_ready_cam_ff2 <= 1'b0;
-            transfer_cam_ff1  <= 1'b0;
-            transfer_cam_ff2  <= 1'b0;
-            init_cam_ff1      <= 1'b0;
-            init_cam_ff2      <= 1'b0;
+            ddr_ready_cam_ff1 <= 1'b0; ddr_ready_cam_ff2 <= 1'b0;
+            init_cam_ff1      <= 1'b0; init_cam_ff2      <= 1'b0;
         end
         else begin
-            ddr_ready_cam_ff1 <= ddr_ready;
-            ddr_ready_cam_ff2 <= ddr_ready_cam_ff1;
-            transfer_cam_ff1  <= transfer_flag;
-            transfer_cam_ff2  <= transfer_cam_ff1;
-            init_cam_ff1      <= cam_init_done;
-            init_cam_ff2      <= init_cam_ff1;
+            ddr_ready_cam_ff1 <= ready_ui;      ddr_ready_cam_ff2 <= ddr_ready_cam_ff1;
+            init_cam_ff1      <= cam_init_done; init_cam_ff2      <= init_cam_ff1;
         end
     end
 
-    ov5640_rgb565_capture #(
-        .IN_WIDTH  (IN_WIDTH),
-        .IN_HEIGHT (IN_HEIGHT)
-    ) u_rgb565_capture (
-        .cam_pclk           (cam_pclk),
-        .rst_n              (rst_n),
-        .capture_enable     (ddr_ready_cam_ff2 && transfer_cam_ff2 && init_cam_ff2),
-        .release_pulse      (capture_release_pulse_cam),
-        .img_vsync          (cam_vsync),
-        .img_data_en        (cam_href),
-        .img_data           (cam_data),
-        .data_ready         (capture_data_ready),
-        .data_out           (capture_data),
-        .data_vld           (capture_data_vld),
-        .frame_start_toggle (capture_start_toggle),
-        .frame_done_toggle  (capture_done_toggle),
-        .pixel_count        (capture_pixel_count_cam),
-        .frame_error        (capture_error_cam),
-        .capture_busy       (capture_busy)
+    cam_tile_capture #(
+        .IN_W (IN_WIDTH),
+        .IN_H (IN_HEIGHT)
+    ) u_cam_capture (
+        .cam_pclk              (cam_pclk),
+        .cam_rst_n             (rst_n),
+        .cam_enable            (ddr_ready_cam_ff2 && init_cam_ff2),
+        .cam_vsync             (cam_vsync),
+        .cam_href              (cam_href),
+        .cam_data              (cam_data),
+        .ui_clk                (ui_clk),
+        .ui_rst_n              (ui_rst_n),
+        .wr_req                (cam_wr_req),
+        .wr_grant              (cam_wr_grant),
+        .wr_addr               (cam_wr_addr),
+        .wr_data               (cam_wr_data),
+        .wr_valid              (cam_wr_valid),
+        .wr_ready              (cam_wr_ready),
+        .wr_done_burst         (cam_wr_done),
+        .lock_read_bank        (lock_read_bank),
+        .ready_bank            (src_ready_bank),
+        .locked_bank           (locked_read_bank),
+        .src_frame_valid       (src_frame_valid),
+        .frame_published_pulse (src_frame_published)
     );
 
-    cdc_toggle_to_pulse u_release_to_cam (
-        .dst_clk      (cam_pclk),
-        .dst_rst_n    (rst_n),
-        .async_toggle (capture_release_toggle),
-        .dst_pulse    (capture_release_pulse_cam),
+    mig_7series_0 u_mig_7series_0 (
+        .ddr3_addr           (ddr3_addr),
+        .ddr3_ba             (ddr3_ba),
+        .ddr3_cas_n          (ddr3_cas_n),
+        .ddr3_ck_n           (ddr3_ck_n),
+        .ddr3_ck_p           (ddr3_ck_p),
+        .ddr3_cke            (ddr3_cke),
+        .ddr3_ras_n          (ddr3_ras_n),
+        .ddr3_reset_n        (ddr3_reset_n),
+        .ddr3_we_n           (ddr3_we_n),
+        .ddr3_dq             (ddr3_dq),
+        .ddr3_dqs_n          (ddr3_dqs_n),
+        .ddr3_dqs_p          (ddr3_dqs_p),
+        .init_calib_complete (init_calib_complete),
+        .ddr3_cs_n           (ddr3_cs_n),
+        .ddr3_dm             (ddr3_dm),
+        .ddr3_odt            (ddr3_odt),
+        .app_addr            (app_addr),
+        .app_cmd             (app_cmd),
+        .app_en              (app_en),
+        .app_wdf_data        (app_wdf_data),
+        .app_wdf_end         (app_wdf_end),
+        .app_wdf_wren        (app_wdf_wren),
+        .app_rd_data         (app_rd_data),
+        .app_rd_data_end     (app_rd_data_end),
+        .app_rd_data_valid   (app_rd_data_valid),
+        .app_rdy             (app_rdy),
+        .app_wdf_rdy         (app_wdf_rdy),
+        .app_sr_req          (1'b0),
+        .app_ref_req         (1'b0),
+        .app_zq_req          (1'b0),
+        .app_sr_active       (),
+        .app_ref_ack         (),
+        .app_zq_ack          (),
+        .ui_clk              (ui_clk),
+        .ui_clk_sync_rst     (ui_clk_sync_rst),
+        .app_wdf_mask        (32'd0),
+        .sys_clk_i           (clk_200m),
+        .clk_ref_i           (clk_200m),
+        .sys_rst             (rst_n)
+    );
+
+    ddr3_mig_arbiter #(
+        .ADDR_WIDTH (ADDR_WIDTH)
+    ) u_mig_arbiter (
+        .clk               (ui_clk),
+        .rst_n             (ui_rst_n),
+        .hdmi_req          (hdmi_req),
+        .hdmi_grant        (hdmi_grant),
+        .hdmi_addr         (hdmi_addr),
+        .hdmi_len          (hdmi_len),
+        .hdmi_rdata        (hdmi_rdata),
+        .hdmi_rvalid       (hdmi_rvalid),
+        .hdmi_done         (hdmi_done),
+        .cam_req           (cam_wr_req),
+        .cam_grant         (cam_wr_grant),
+        .cam_addr          (cam_wr_addr),
+        .cam_wdata         (cam_wr_data),
+        .cam_wvalid        (cam_wr_valid),
+        .cam_wready        (cam_wr_ready),
+        .cam_done          (cam_wr_done),
+        .udp_req           (udp_rd_req),
+        .udp_grant         (udp_rd_grant),
+        .udp_addr          (udp_rd_addr),
+        .udp_len           (udp_rd_len),
+        .udp_rdata         (udp_rd_rdata),
+        .udp_rvalid        (udp_rd_rvalid),
+        .udp_done          (udp_rd_done),
+        .warp_req          (warp_mem_req),
+        .warp_is_write     (warp_mem_is_wr),
+        .warp_grant        (warp_mem_grant),
+        .warp_addr         (warp_mem_addr),
+        .warp_len          (warp_mem_len),
+        .warp_wdata        (warp_mem_wdata),
+        .warp_wvalid       (warp_mem_wvalid),
+        .warp_wready       (warp_mem_wready),
+        .warp_rdata        (warp_mem_rdata),
+        .warp_rvalid       (warp_mem_rvalid),
+        .warp_done         (warp_mem_done),
+        .app_addr          (app_addr),
+        .app_cmd           (app_cmd),
+        .app_en            (app_en),
+        .app_wdf_data      (app_wdf_data),
+        .app_wdf_end       (app_wdf_end),
+        .app_wdf_wren      (app_wdf_wren),
+        .app_rd_data       (app_rd_data),
+        .app_rd_data_end   (app_rd_data_end),
+        .app_rd_data_valid (app_rd_data_valid),
+        .app_rdy           (app_rdy),
+        .app_wdf_rdy       (app_wdf_rdy)
+    );
+
+    // CDC: eth_rx_clk -> ui_clk
+    cdc_toggle_to_pulse u_sz_to_ui (
+        .dst_clk      (ui_clk),
+        .dst_rst_n    (ui_rst_n),
+        .async_toggle (sz_update_tog),
+        .dst_pulse    (sz_update_pulse_ui),
         .dst_level    ()
     );
 
-    cdc_toggle_to_pulse u_capture_start_to_ui (
+    cdc_toggle_to_pulse u_af_to_ui (
         .dst_clk      (ui_clk),
         .dst_rst_n    (ui_rst_n),
-        .async_toggle (capture_start_toggle),
-        .dst_pulse    (capture_start_pulse_ui),
+        .async_toggle (af_update_tog),
+        .dst_pulse    (af_update_pulse_ui),
         .dst_level    ()
     );
 
-    cdc_toggle_to_pulse u_capture_done_to_ui (
+    cdc_toggle_to_pulse u_fsent_to_ui (
         .dst_clk      (ui_clk),
         .dst_rst_n    (ui_rst_n),
-        .async_toggle (capture_done_toggle),
-        .dst_pulse    (capture_done_pulse_ui),
-        .dst_level    ()
-    );
-
-    cdc_toggle_to_pulse u_cfg_update_to_ui (
-        .dst_clk      (ui_clk),
-        .dst_rst_n    (ui_rst_n),
-        .async_toggle (cfg_update_toggle),
-        .dst_pulse    (cfg_update_pulse_ui),
-        .dst_level    ()
-    );
-
-    cdc_toggle_to_pulse u_frame_sent_to_ui (
-        .dst_clk      (ui_clk),
-        .dst_rst_n    (ui_rst_n),
-        .async_toggle (frame_sent_toggle),
+        .async_toggle (frame_sent_tog),
         .dst_pulse    (frame_sent_pulse_ui),
         .dst_level    ()
     );
 
     always @(posedge ui_clk or negedge ui_rst_n) begin
         if (!ui_rst_n) begin
-            capture_error_ui_ff1 <= 1'b0;
-            capture_error_ui_ff2 <= 1'b0;
-            cfg_out_w_ui_ff1     <= DEFAULT_OUT_W;
-            cfg_out_w_ui_ff2     <= DEFAULT_OUT_W;
-            cfg_out_h_ui_ff1     <= DEFAULT_OUT_H;
-            cfg_out_h_ui_ff2     <= DEFAULT_OUT_H;
+            transfer_ui_ff1 <= 1'b1;          transfer_ui_ff2 <= 1'b1;
+            sz_w_ui_ff1     <= DEFAULT_UDP_W; sz_w_ui_ff2     <= DEFAULT_UDP_W;
+            sz_h_ui_ff1     <= DEFAULT_UDP_H; sz_h_ui_ff2     <= DEFAULT_UDP_H;
+            af_mask_ui_ff1  <= 2'b11;         af_mask_ui_ff2  <= 2'b11;
+            af_fmt_ui_ff1   <= 1'b0;          af_fmt_ui_ff2   <= 1'b0;
+            af_w_ui_ff1     <= DEFAULT_UDP_W; af_w_ui_ff2     <= DEFAULT_UDP_W;
+            af_h_ui_ff1     <= DEFAULT_UDP_H; af_h_ui_ff2     <= DEFAULT_UDP_H;
+            af_a_ui_ff1     <= 24'sd4096;     af_a_ui_ff2     <= 24'sd4096;
+            af_b_ui_ff1     <= 24'sd0;        af_b_ui_ff2     <= 24'sd0;
+            af_c_ui_ff1     <= 24'sd0;        af_c_ui_ff2     <= 24'sd0;
+            af_d_ui_ff1     <= 24'sd4096;     af_d_ui_ff2     <= 24'sd4096;
+            af_cx_ui_ff1    <= 16'sd5112;     af_cx_ui_ff2    <= 16'sd5112;
+            af_cy_ui_ff1    <= 16'sd3832;     af_cy_ui_ff2    <= 16'sd3832;
         end
         else begin
-            capture_error_ui_ff1 <= capture_error_cam;
-            capture_error_ui_ff2 <= capture_error_ui_ff1;
-            cfg_out_w_ui_ff1     <= cfg_out_w_eth;
-            cfg_out_w_ui_ff2     <= cfg_out_w_ui_ff1;
-            cfg_out_h_ui_ff1     <= cfg_out_h_eth;
-            cfg_out_h_ui_ff2     <= cfg_out_h_ui_ff1;
+            transfer_ui_ff1 <= transfer_flag;      transfer_ui_ff2 <= transfer_ui_ff1;
+            sz_w_ui_ff1     <= sz_out_w_eth;       sz_w_ui_ff2     <= sz_w_ui_ff1;
+            sz_h_ui_ff1     <= sz_out_h_eth;       sz_h_ui_ff2     <= sz_h_ui_ff1;
+            af_mask_ui_ff1  <= af_target_mask_eth; af_mask_ui_ff2  <= af_mask_ui_ff1;
+            af_fmt_ui_ff1   <= af_fmt_rgb565_eth;  af_fmt_ui_ff2   <= af_fmt_ui_ff1;
+            af_w_ui_ff1     <= af_out_w_eth;       af_w_ui_ff2     <= af_w_ui_ff1;
+            af_h_ui_ff1     <= af_out_h_eth;       af_h_ui_ff2     <= af_h_ui_ff1;
+            af_a_ui_ff1     <= af_a_eth;           af_a_ui_ff2     <= af_a_ui_ff1;
+            af_b_ui_ff1     <= af_b_eth;           af_b_ui_ff2     <= af_b_ui_ff1;
+            af_c_ui_ff1     <= af_c_eth;           af_c_ui_ff2     <= af_c_ui_ff1;
+            af_d_ui_ff1     <= af_d_eth;           af_d_ui_ff2     <= af_d_ui_ff1;
+            af_cx_ui_ff1    <= af_cx_eth;          af_cx_ui_ff2    <= af_cx_ui_ff1;
+            af_cy_ui_ff1    <= af_cy_eth;          af_cy_ui_ff2    <= af_cy_ui_ff1;
         end
     end
 
-    video_frame_manager #(
-        .ADDR_WIDTH    (ADDR_WIDTH),
-        .IN_WIDTH      (IN_WIDTH),
-        .IN_HEIGHT     (IN_HEIGHT),
-        .DEFAULT_OUT_W (DEFAULT_OUT_W),
-        .DEFAULT_OUT_H (DEFAULT_OUT_H)
-    ) u_video_frame_manager (
+    // Track first published HDMI frame
+    always @(posedge ui_clk or negedge ui_rst_n) begin
+        if (!ui_rst_n)
+            hdmi_published_valid <= 1'b0;
+        else if (warp_done && warp_dst_rgb565)
+            hdmi_published_valid <= 1'b1;
+    end
+
+    warp_scheduler #(
+        .SRC_W         (IN_WIDTH),
+        .SRC_H         (IN_HEIGHT),
+        .HDMI_W        (HDMI_WIDTH),
+        .HDMI_H        (HDMI_HEIGHT),
+        .DEFAULT_UDP_W (DEFAULT_UDP_W),
+        .DEFAULT_UDP_H (DEFAULT_UDP_H)
+    ) u_warp_scheduler (
         .clk                    (ui_clk),
         .rst_n                  (ui_rst_n),
-        .capture_start_pulse    (capture_start_pulse_ui),
-        .capture_done_pulse     (capture_done_pulse_ui),
-        .capture_error          (capture_error_ui_ff2),
-        .ddr_write_done         (ddr_write_done),
-        .cfg_update_pulse       (cfg_update_pulse_ui),
-        .cfg_out_w              (cfg_out_w_ui_ff2),
-        .cfg_out_h              (cfg_out_h_ui_ff2),
-        .line_req_valid         (line_req_valid),
-        .line_req_y             (line_req_y),
-        .scale_done             (scale_done),
-        .scale_start_pulse      (scale_start_pulse),
-        .active_out_w           (active_out_w_ui),
-        .active_out_h           (active_out_h_ui),
+        .src_frame_valid        (src_frame_valid),
+        .src_ready_bank         (src_ready_bank),
+        .src_frame_published    (src_frame_published),
+        .lock_read_bank         (lock_read_bank),
+        .locked_read_bank       (locked_read_bank),
+        .udp_transfer_flag      (transfer_ui_ff2),
+        .sz_update_pulse        (sz_update_pulse_ui),
+        .sz_out_w               (sz_w_ui_ff2),
+        .sz_out_h               (sz_h_ui_ff2),
+        .af_update_pulse        (af_update_pulse_ui),
+        .af_target_mask         (af_mask_ui_ff2),
+        .af_fmt_rgb565          (af_fmt_ui_ff2),
+        .af_out_w               (af_w_ui_ff2),
+        .af_out_h               (af_h_ui_ff2),
+        .af_a_q                 (af_a_ui_ff2),
+        .af_b_q                 (af_b_ui_ff2),
+        .af_c_q                 (af_c_ui_ff2),
+        .af_d_q                 (af_d_ui_ff2),
+        .af_cx_q                (af_cx_ui_ff2),
+        .af_cy_q                (af_cy_ui_ff2),
+        .hdmi_displayed_bank    (hdmi_displayed_bank),
+        .hdmi_published_bank    (hdmi_published_bank),
         .frame_sent_pulse       (frame_sent_pulse_ui),
-        .write_start            (write_start),
-        .write_stop             (write_stop),
-        .read_start             (read_start),
-        .addr_wr_min            (addr_wr_min),
-        .addr_wr_max            (addr_wr_max),
-        .addr_rd_min            (addr_rd_min),
-        .addr_rd_max            (addr_rd_max),
-        .frame_ready_toggle     (frame_ready_toggle),
-        .capture_release_toggle (capture_release_toggle)
+        .udp_read_start         (udp_read_start),
+        .udp_frame_ready_toggle (udp_frame_ready_tog),
+        .udp_active_w           (udp_active_w_ui),
+        .udp_active_h           (udp_active_h_ui),
+        .udp_active_fmt_565     (udp_active_fmt_565_ui),
+        .warp_start             (warp_start),
+        .warp_src_bank          (warp_src_bank),
+        .warp_dst_rgb565        (warp_dst_rgb565),
+        .warp_dst_base          (warp_dst_base),
+        .warp_dst_stride        (warp_dst_stride),
+        .warp_out_w             (warp_out_w),
+        .warp_out_h             (warp_out_h),
+        .warp_a_q               (warp_a_q),
+        .warp_b_q               (warp_b_q),
+        .warp_c_q               (warp_c_q),
+        .warp_d_q               (warp_d_q),
+        .warp_cx_q              (warp_cx_q),
+        .warp_cy_q              (warp_cy_q),
+        .warp_done              (warp_done)
     );
 
-    ddr3_top #(
-        .DATA_WIDTH       (32),
-        .DDR3_DATA_WIDTH  (DDR3_DATA_WIDTH),
-        .ADDR_WIDTH       (ADDR_WIDTH),
-        .FIFO_WRITE_DEPTH (DDR_FIFO_DEPTH)
-    ) u_ddr3_top (
-        .hdmi_enable         (init_cam_ff2 && ddr_ready_cam_ff2),
-        .cam_vsync(cam_vsync), .cam_href(cam_href), .cam_d(cam_data),
-        .cfg_w(cfg_out_w_eth), .cfg_h(cfg_out_h_eth), .cfg_toggle(cfg_update_toggle),
-        .tmds_p(tmds_p), .tmds_n(tmds_n),
-        .clk                 (sys_clk),
-        .rst_n               (rst_n),
-        .wr_fifo_wrclk       (cam_pclk),
-        .wr_fifo_wrrst       (rst_n),
-        .rd_fifo_rdclk       (ui_clk),
-        .rd_fifo_rdrst       (ui_rst_n),
-        .ddr3_dq             (ddr3_dq),
-        .ddr3_dqs_n          (ddr3_dqs_n),
-        .ddr3_dqs_p          (ddr3_dqs_p),
-        .ddr3_addr           (ddr3_addr),
-        .ddr3_ba             (ddr3_ba),
-        .ddr3_ras_n          (ddr3_ras_n),
-        .ddr3_cas_n          (ddr3_cas_n),
-        .ddr3_we_n           (ddr3_we_n),
-        .ddr3_reset_n        (ddr3_reset_n),
-        .ddr3_ck_p           (ddr3_ck_p),
-        .ddr3_ck_n           (ddr3_ck_n),
-        .ddr3_cke            (ddr3_cke),
-        .ddr3_cs_n           (ddr3_cs_n),
-        .ddr3_dm             (ddr3_dm),
-        .ddr3_odt            (ddr3_odt),
-        .sys_clk_i           (clk_200m),
-        .clk_ref_i           (clk_200m),
-        .sys_rst             (rst_n),
-        .data_in             (capture_data),
-        .data_vld            (capture_data_vld),
-        .data_ready          (capture_data_ready),
-        .addr_wr_min         (addr_wr_min),
-        .addr_wr_max         (addr_wr_max),
-        .addr_rd_min         (addr_rd_min),
-        .addr_rd_max         (addr_rd_max),
-        .write_start         (write_start),
-        .write_stop          (write_stop),
-        .read_start          (read_start),
-        .dout_rd_en          (ddr_dout_rd_en),
-        .dout_o              (ddr_dout),
-        .dout_vld            (ddr_dout_vld),
-        .dout_empty          (ddr_dout_empty),
-        .dout_data_count     (ddr_dout_count),
-        .write_done          (ddr_write_done),
-        .read_done           (ddr_read_done),
-        .ddr_ready           (ddr_ready),
-        .ui_clk_o            (ui_clk),
-        .ui_rst_n_o          (ui_rst_n)
-    );
-
-    scale_top #(
-        .ADDR_WIDTH (11),
-        .FRAC_BITS  (8)
-    ) u_scale_top (
+    warp_engine #(
+        .SRC_W      (IN_WIDTH),
+        .SRC_H      (IN_HEIGHT),
+        .ADDR_WIDTH (ADDR_WIDTH)
+    ) u_warp_engine (
         .clk            (ui_clk),
         .rst_n          (ui_rst_n),
-        .start_pulse    (scale_start_pulse),
-        .in_width       (IN_WIDTH[11:0]),
-        .in_height      (IN_HEIGHT[11:0]),
-        .out_width      (active_out_w_ui),
-        .out_height     (active_out_h_ui),
-        .ddr_data       (ddr_dout),
-        .ddr_empty      (ddr_dout_empty),
-        .ddr_rd_en      (ddr_dout_rd_en),
-        .ddr_read_done  (ddr_read_done),
-        .line_req_valid (line_req_valid),
-        .line_req_y     (line_req_y),
-        .tx_fifo_space  (tx_fifo_space),
-        .pixel_out      (scale_pixel_out),
-        .pixel_valid    (scale_pixel_valid),
-        .scale_done     (scale_done)
+        .start          (warp_start),
+        .src_bank       (warp_src_bank),
+        .dst_is_rgb565  (warp_dst_rgb565),
+        .dst_base       (warp_dst_base),
+        .dst_row_stride (warp_dst_stride),
+        .out_w          (warp_out_w),
+        .out_h          (warp_out_h),
+        .a_q            (warp_a_q),
+        .b_q            (warp_b_q),
+        .c_q            (warp_c_q),
+        .d_q            (warp_d_q),
+        .src_cx_q       (warp_cx_q),
+        .src_cy_q       (warp_cy_q),
+        .busy           (warp_busy),
+        .done           (warp_done),
+        .mem_req        (warp_mem_req),
+        .mem_is_write   (warp_mem_is_wr),
+        .mem_grant      (warp_mem_grant),
+        .mem_addr       (warp_mem_addr),
+        .mem_len        (warp_mem_len),
+        .mem_wdata      (warp_mem_wdata),
+        .mem_wvalid     (warp_mem_wvalid),
+        .mem_wready     (warp_mem_wready),
+        .mem_rdata      (warp_mem_rdata),
+        .mem_rvalid     (warp_mem_rvalid),
+        .mem_done       (warp_mem_done)
+    );
+
+    hdmi_scan_linear #(
+        .H_ACT      (HDMI_WIDTH),
+        .V_ACT      (HDMI_HEIGHT),
+        .ADDR_WIDTH (ADDR_WIDTH)
+    ) u_hdmi_scan (
+        .clk_200m        (clk_200m),
+        .rst_n           (rst_n),
+        .ui_clk          (ui_clk),
+        .ui_rst_n        (ui_rst_n),
+        .published_bank  (hdmi_published_bank),
+        .published_valid (hdmi_published_valid),
+        .displayed_bank  (hdmi_displayed_bank),
+        .mem_req         (hdmi_req),
+        .mem_grant       (hdmi_grant),
+        .mem_addr        (hdmi_addr),
+        .mem_len         (hdmi_len),
+        .mem_rdata       (hdmi_rdata),
+        .mem_rvalid      (hdmi_rvalid),
+        .mem_done        (hdmi_done),
+        .tmds_p          (tmds_p),
+        .tmds_n          (tmds_n)
+    );
+
+    udp_ddr_reader #(
+        .ADDR_WIDTH (ADDR_WIDTH)
+    ) u_udp_ddr_reader (
+        .clk           (ui_clk),
+        .rst_n         (ui_rst_n),
+        .start_pulse   (udp_read_start),
+        .out_w         (udp_active_w_ui),
+        .out_h         (udp_active_h_ui),
+        .mem_req       (udp_rd_req),
+        .mem_grant     (udp_rd_grant),
+        .mem_addr      (udp_rd_addr),
+        .mem_len       (udp_rd_len),
+        .mem_rdata     (udp_rd_rdata),
+        .mem_rvalid    (udp_rd_rvalid),
+        .mem_done      (udp_rd_done),
+        .tx_fifo_space (tx_fifo_space),
+        .tx_wdata      (tx_fifo_wdata),
+        .tx_winc       (tx_fifo_winc)
     );
 
     fifo #(
@@ -427,8 +574,8 @@ module ov5640_zoom_udp_top #(
         .READ_DSIZE  (24),
         .WRITE_DEPTH (TX_FIFO_DEPTH)
     ) u_tx_rgb_fifo (
-        .wdata         (scale_pixel_out),
-        .winc          (scale_pixel_valid && !tx_fifo_full),
+        .wdata         (tx_fifo_wdata),
+        .winc          (tx_fifo_winc && !tx_fifo_full),
         .wclk          (ui_clk),
         .wrst_n        (ui_rst_n),
         .rinc          (tx_fifo_rd_en && !tx_fifo_empty),
@@ -445,50 +592,48 @@ module ov5640_zoom_udp_top #(
     cdc_toggle_to_pulse u_frame_ready_to_eth (
         .dst_clk      (eth_tx_clk),
         .dst_rst_n    (rst_n),
-        .async_toggle (frame_ready_toggle),
+        .async_toggle (udp_frame_ready_tog),
         .dst_pulse    (frame_ready_pulse_eth),
         .dst_level    ()
     );
 
     always @(posedge eth_tx_clk or negedge rst_n) begin
         if (!rst_n) begin
-            active_out_w_eth_ff1 <= DEFAULT_OUT_W;
-            active_out_w_eth_ff2 <= DEFAULT_OUT_W;
-            active_out_h_eth_ff1 <= DEFAULT_OUT_H;
-            active_out_h_eth_ff2 <= DEFAULT_OUT_H;
+            udp_w_eth_ff1   <= DEFAULT_UDP_W; udp_w_eth_ff2   <= DEFAULT_UDP_W;
+            udp_h_eth_ff1   <= DEFAULT_UDP_H; udp_h_eth_ff2   <= DEFAULT_UDP_H;
+            udp_fmt_eth_ff1 <= 1'b0;          udp_fmt_eth_ff2 <= 1'b0;
         end
         else begin
-            active_out_w_eth_ff1 <= active_out_w_ui;
-            active_out_w_eth_ff2 <= active_out_w_eth_ff1;
-            active_out_h_eth_ff1 <= active_out_h_ui;
-            active_out_h_eth_ff2 <= active_out_h_eth_ff1;
+            udp_w_eth_ff1   <= udp_active_w_ui;       udp_w_eth_ff2   <= udp_w_eth_ff1;
+            udp_h_eth_ff1   <= udp_active_h_ui;       udp_h_eth_ff2   <= udp_h_eth_ff1;
+            udp_fmt_eth_ff1 <= udp_active_fmt_565_ui; udp_fmt_eth_ff2 <= udp_fmt_eth_ff1;
         end
     end
 
     video_udp_packetizer #(
-        .FIFO_COUNT_WIDTH  (TX_COUNT_WIDTH),
-        .PIXELS_PER_PACKET (480)
+        .FIFO_COUNT_WIDTH (TX_COUNT_WIDTH)
     ) u_video_udp_packetizer (
-        .clk               (eth_tx_clk),
-        .rst_n             (rst_n),
-        .frame_ready_pulse (frame_ready_pulse_eth),
-        .frame_width_in    (active_out_w_eth_ff2),
-        .frame_height_in   (active_out_h_eth_ff2),
-        .fifo_data         (tx_fifo_rdata),
-        .fifo_empty        (tx_fifo_empty),
-        .fifo_data_count   (tx_rd_data_count),
-        .fifo_rd_en        (tx_fifo_rd_en),
-        .udp_tx_req        (udp_tx_req),
-        .udp_tx_done       (udp_tx_done),
-        .udp_tx_start_en   (udp_tx_start_en),
-        .udp_tx_data       (udp_tx_data),
-        .udp_tx_byte_num   (udp_tx_byte_num),
-        .frame_sent_toggle (frame_sent_toggle)
+        .clk                 (eth_tx_clk),
+        .rst_n               (rst_n),
+        .frame_ready_pulse   (frame_ready_pulse_eth),
+        .frame_width_in      (udp_w_eth_ff2),
+        .frame_height_in     (udp_h_eth_ff2),
+        .frame_fmt_rgb565_in (udp_fmt_eth_ff2),
+        .fifo_data           (tx_fifo_rdata),
+        .fifo_empty          (tx_fifo_empty),
+        .fifo_data_count     (tx_rd_data_count),
+        .fifo_rd_en          (tx_fifo_rd_en),
+        .udp_tx_req          (udp_tx_req),
+        .udp_tx_done         (udp_tx_done),
+        .udp_tx_start_en     (udp_tx_start_en),
+        .udp_tx_data         (udp_tx_data),
+        .udp_tx_byte_num     (udp_tx_byte_num),
+        .frame_sent_toggle   (frame_sent_tog)
     );
 
     video_ctrl_cmd #(
-        .DEFAULT_OUT_W (DEFAULT_OUT_W),
-        .DEFAULT_OUT_H (DEFAULT_OUT_H),
+        .DEFAULT_OUT_W (DEFAULT_UDP_W),
+        .DEFAULT_OUT_H (DEFAULT_UDP_H),
         .AUTO_START    (1'b1)
     ) u_video_ctrl_cmd (
         .clk               (eth_rx_clk),
@@ -498,9 +643,20 @@ module ov5640_zoom_udp_top #(
         .udp_rec_data      (udp_rec_data),
         .udp_rec_byte_num  (udp_rec_byte_num),
         .transfer_flag     (transfer_flag),
-        .cfg_out_w         (cfg_out_w_eth),
-        .cfg_out_h         (cfg_out_h_eth),
-        .cfg_update_toggle (cfg_update_toggle)
+        .sz_out_w          (sz_out_w_eth),
+        .sz_out_h          (sz_out_h_eth),
+        .sz_update_toggle  (sz_update_tog),
+        .af_target_mask    (af_target_mask_eth),
+        .af_fmt_rgb565     (af_fmt_rgb565_eth),
+        .af_out_w          (af_out_w_eth),
+        .af_out_h          (af_out_h_eth),
+        .af_a_q            (af_a_eth),
+        .af_b_q            (af_b_eth),
+        .af_c_q            (af_c_eth),
+        .af_d_q            (af_d_eth),
+        .af_cx_q           (af_cx_eth),
+        .af_cy_q           (af_cy_eth),
+        .af_update_toggle  (af_update_tog)
     );
 
     eth_top #(
@@ -541,11 +697,9 @@ module ov5640_zoom_udp_top #(
         .probe5 (tx_fifo_empty)
     );
 
-    wire unused_capture_busy            = capture_busy;
-    wire [31:0] unused_pixel_count      = capture_pixel_count_cam;
-    wire unused_ddr_dout_vld            = ddr_dout_vld;
-    wire [DDR_COUNT_WIDTH-1:0] unused_ddr_dout_count = ddr_dout_count;
-    wire unused_tx_fifo_rd_vld          = tx_fifo_rd_vld;
+    wire unused_warp_busy     = warp_busy;
+    wire unused_tx_fifo_vld   = tx_fifo_rd_vld;
+    wire unused_ready_ui      = ready_ui;
 
 endmodule
 

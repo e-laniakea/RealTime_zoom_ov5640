@@ -49,8 +49,20 @@
 
 ### 2.4 HDMI_B 显示时钟（`MMCME2_BASE`）与生成时钟约束
 
-- `hdmi_path` 内部例化 `MMCME2_BASE`（输入 `clk_200m`、`DIVCLK_DIVIDE = 4`、`CLKFBOUT_MULT_F = 13.0`），生成 `65.0 MHz` 像素时钟（`CLKOUT0_DIVIDE_F = 10.0`）和 `325.0 MHz` 5× 串化时钟（`CLKOUT1_DIVIDE = 2`），对应 `1024×768@60Hz` XGA 时序。
-- XDC 中显式声明 `create_generated_clock -name sccb_dri_clk`（`u_i2c_dri/dri_clk_reg/Q`，50 分频）以及 `hdmi_path` 跨时钟域异步约束（`set_max_delay -datapath_only 8.0` 与两级同步器入口 `set_false_path`）。
+- `hdmi_scan_linear` 内部例化 `MMCME2_BASE`（输入 `clk_200m`、`DIVCLK_DIVIDE = 4`、`CLKFBOUT_MULT_F = 13.0`），生成 `65.0 MHz` 像素时钟（`CLKOUT0_DIVIDE_F = 10.0`）和 `325.0 MHz` 5× 串化时钟（`CLKOUT1_DIVIDE = 2`），对应 `1024×768@60Hz` XGA 时序。
+- XDC 中显式声明 `create_generated_clock -name sccb_dri_clk`（`u_i2c_dri/dri_clk_reg/Q`，50 分频）、`hdmi_ui_async` 异步时钟组（隔离 `mig_7series_0/ui_clk` 与 HDMI `pix_clk`/`fast_clk`），以及 `pix_rst_sync` 异步清零 `set_false_path`。
+
+### 2.5 Vivado 2022.2 实现结果（`xc7a35tfgg484-2`）
+
+| 指标 | 已用 / 结果 | 可用 / 目标 | 占比 / 状态 |
+| :--- | :--- | :--- | :--- |
+| Slice LUTs | 13,565 | 20,800 | 65.22% |
+| Slice Registers (FF) | 17,055 | 41,600 | 41.00% |
+| Block RAM Tile | 20.5（12 RAMB36 + 17 RAMB18） | 50 | 41.00% |
+| DSPs (`DSP48E1`) | 12 | 90 | 13.33% |
+| Bonded IOB | 108 | 250 | 43.20% |
+| Setup (`WNS` / `TNS`) | `+0.526 ns` / `0.000 ns` | `> 0 ns` | 0 违例端点（53,092 个端点） |
+| Hold (`WHS` / `THS`) | `+0.029 ns` / `0.000 ns` | `> 0 ns` | 0 违例端点（53,073 个端点） |
 
 ---
 

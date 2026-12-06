@@ -1,80 +1,63 @@
 # RealTime_zoom_ov5640
 
-English | [简体中文](README_zh.md)
+[English](README.md) | [简体中文](README_zh.md)
 
-Pure-Verilog OV5640 video capture, DDR3 buffering, and live image scaling on Xilinx Artix-7 (`xc7a35tfgg484-2`). The camera runs at 640×480 RGB565 and feeds two independent display paths, both resizable on the fly via UDP commands from the PC host:
+Pure Verilog OV5640 real-time affine rotation and stepless bilinear zoom pipeline on Xilinx Artix-7 (`xc7a35tfgg484-2`). A single Q11.12 inverse affine core with a 64-tile on-chip texture cache rotates (0°–360°) and scales incoming 640×480 frames in one resampling pass inside a fixed crop viewport with black out-of-bounds padding, driving `HDMI_B` (1024×768@60Hz display-only) and `GE0` Gigabit UDP (`ZRGB` RGB888 / `Z565` RGB565, 32×24 to 1920×1080) with independent or synchronized channel parameters.
 
-- **Gigabit UDP (`GE0`)**: 4-stage pipelined bilinear scaler, 32×24 to 1920×1080 output, streamed in `ZRGB` packets to a Python/Tk viewer.
-- **HDMI (`HDMI_B`)**: dual-bank DDR3 framebuffer with vertical-blanking page flip and nearest-neighbor scaling centered inside a 1024×768@60Hz frame.
+See [docs/bringup.md](docs/bringup.md) for wiring, simulation, and build steps, and [docs/architecture.md](docs/architecture.md) for DDR3 tile layout and protocol details.
 
-Wiring, board bring-up, UVM/GUI regression, and build notes are in [docs/bringup.md](docs/bringup.md).
-
-## Architecture
+## Dataflow
 
 ```mermaid
 flowchart TD
-    CAM["OV5640 (640x480 RGB565)"] --> CAP["DVP Capture"]
-    CAP --> DDR["DDR3 MIG (2x NT5CB128M16FP)"]
-    DDR -->|"Bilinear Scaler"| UDP["UDP + RGMII (GE0)"]
-    UDP <-->|"UDP :1234 (ZRGB / SZ)"| PC["PC Viewer (Python)"]
-    DDR -->|"Dual-Bank + Nearest"| HDMI["TMDS TX (HDMI_B 1024x768)"]
+    OV["OV5640 640x480 RGB565"] --> CAP["cam_tile_capture (8-row strip BRAM)"]
+    CAP --> ARB["ddr3_mig_arbiter (MIG 256-bit @ 100 MHz)"]
+    ARB --> DDR["DDR3 Triple-Tile Src + HDMI Ping-Pong + UDP Dst"]
+    DDR --> CACHE["warp_tile_cache (64x 16x8 tiles, 4-bank BRAM)"]
+    CACHE --> WARP["warp_engine (Q11.12 affine + Q0.8 bilinear, 4-stage)"]
+    WARP --> ARB
+    DDR --> HDMI["hdmi_scan_linear -> dvi_transmitter_top -> HDMI_B 1024x768@60Hz"]
+    DDR --> UREAD["udp_ddr_reader -> TX Async FIFO -> video_udp_packetizer (ZRGB/Z565)"]
+    UREAD --> ETH["eth_top Gigabit RGMII -> GE0"]
+    ETH --> CMD["video_ctrl_cmd ('1'/'0', SZ, 28B AF)"]
+    CMD --> SCH["warp_scheduler (HDMI / PC dual param banks)"]
+    SCH --> WARP
 ```
 
-- **UDP path (`0x0000000`)**: captures one frame into DDR3, runs row-cached bilinear interpolation at 100 MHz (`ui_clk`), and holds new camera frames until UDP transmission finishes.
-- **HDMI path (`0x0100000`)**: writes into two 512K-word banks via the shared MIG arbiter (`hdmi_mem`) and scans out 1024×768@60Hz (65 MHz pixel clock) over 4-pair direct TMDS. Output dimensions above 1024×768 are ignored on HDMI.
+## Outputs & Features
 
-## Hardware & Defaults
+- **Unified single-pass warp**: Inverse 2×2 affine transform combines arbitrary 0°–360° rotation and stepless zoom (0.25×–4.00× via GUI, or any Q11.12 matrix via `AF`) without double resampling.
+- **Fixed viewport crop**: Out-of-bounds source coordinates fill black (`0x000000`). Both rotation and zoom can be enabled independently or together.
+- **HDMI_B path**: Display-only 1024×768@60Hz (`65 MHz` pixel clock, `325 MHz` TMDS clock) backed by DDR3 RGB565 ping-pong buffers (`0x0200000`, `0x0300000`); keeps running even when UDP streaming is paused.
+- **GE0 UDP path**: Outputs configurable 32×24 to 1920×1080 frames to `192.168.1.102:1234` in either `"ZRGB"` (RGB888, 3 B/px) or `"Z565"` (big-endian RGB565, 2 B/px).
+- **Independent channel control**: PC host tool [host/ov5640_zoom_viewer.py](host/ov5640_zoom_viewer.py) can push synchronized or separate angle/zoom settings to PC and HDMI via 28-byte `"AF"` commands while retaining 6-byte `"SZ"` compatibility.
 
-| Item | Configuration |
-| :--- | :--- |
-| FPGA | `xc7a35tfgg484-2` (Artix-7, FGG484, speed grade -2) |
-| DDR3 | 2 × `NT5CB128M16FP` (32-bit bus, 512 MB, 1.5 V, MIG 4:1 `ui_clk` = 100 MHz) |
-| Camera | OV5640, external 24 MHz XVCLK, SCCB `7'h3c`, 640×480 RGB565 |
-| Ethernet (`GE0`) | RGMII 125 MHz; board `192.168.1.10:1234` (MAC `00:11:22:33:44:55`), PC `192.168.1.102:1234` |
-| HDMI (`HDMI_B`) | Direct `TMDS_33` (`J22`/`K21`/`H20`/`J20`), 1024×768@60Hz, no audio or EDID |
-| UDP Control | `'1'` / `'0'` start or stop UDP stream; `"SZ"` + big-endian `width[15:0]` + `height[15:0]` sets zoom size |
+## Hardware & Vivado 2022.2 Build
+
+- **Device**: `xc7a35tfgg484-2`, dual x16 DDR3 (`32-bit` @ 400 MHz / 800 MT/s, `100 MHz` MIG UI), RGMII Gigabit PHY, direct `TMDS_33` HDMI output
+- **IP / Build Tool**: Vivado 2022.2 (`clk_wiz_0`, `mig_7series_0`, `ila_0`)
+- **Post-Route Utilization**: `13,565 / 20,800` Slice LUTs (65.22%), `17,055 / 41,600` FF (41.00%), `20.5 / 50` BRAM Tiles (41.00%), `12 / 90` DSPs (13.33%)
+- **Timing Summary**: `WNS = +0.526 ns`, `WHS = +0.029 ns`, `TNS = 0.000 ns`, `THS = 0.000 ns` (0 failing endpoints)
 
 ## Quick Start
 
-### Simulation
-
 ```powershell
-# Icarus Verilog smoke test + HDMI/TMDS checks + host pixel replay
-powershell -ExecutionPolicy Bypass -File fpga/scripts/run_sim.ps1
+# 1. End-to-end Verilog + Python bit-exact verification (with GUI loopback)
+powershell -ExecutionPolicy Bypass -File fpga/scripts/run_sim.ps1 -Gui
 
-# Full ModelSim mtiUvm + Tk GUI loopback regression
-powershell -ExecutionPolicy Bypass -File fpga/scripts/run_sim.ps1 -Uvm -Gui
-```
-
-### Bitstream Build
-
-```powershell
-$env:ZOOM_BUILD_DIR = 'C:\build\zoom'   # Keep build path short and ASCII on Windows
+# 2. Generate Vivado project and bitstream (use a short ASCII build path on Windows)
+$env:ZOOM_BUILD_DIR = 'C:\build\zoom'
 vivado -mode batch -source fpga/scripts/build_bitstream.tcl
+
+# 3. Launch PC viewer (host wired NIC: 192.168.1.102/24, board: 192.168.1.10, UDP 1234)
+python host/ov5640_zoom_viewer.py
 ```
 
-Verified with Vivado 2022.2 (`WNS = +0.947 ns`, `WHS = +0.030 ns`, 0 timing violations).
+## Documentation
 
-### Host Viewer
-
-Set the wired NIC to static IP `192.168.1.102/24`, connect to `GE0`, and run:
-
-```powershell
-cd host
-pip install -r requirements.txt
-python ov5640_zoom_viewer.py --board-ip 192.168.1.10 --bind-ip 192.168.1.102 --port 1234
-```
-
-## Layout
-
-- `fpga/rtl/` — top-level, OV5640 SCCB/capture, bilinear scaler, DDR3/MIG wrapper, HDMI/TMDS, async FIFO, RGMII/UDP/ARP stack
-- `fpga/constraints/` — pinout and async clock-domain constraints (`ov5640_zoom_udp_top.xdc`)
-- `fpga/ip/` — `clk_wiz_0`, `mig_7series_0` (`mig_a.prj`), `ila_0`
-- `fpga/sim/` — Icarus/UVM testbenches, HDMI/TMDS checks, and Python pixel/GUI scoreboards
-- `fpga/scripts/` — Vivado project/build Tcl scripts and simulation runner
-- `host/` — Python Tkinter viewer (`ov5640_zoom_viewer.py`) and CLI frame dumper (`receive_rgb_udp.py`)
-- `docs/` — [bringup.md](docs/bringup.md), [architecture.md](docs/architecture.md), [hardware_config.md](docs/hardware_config.md), [host_viewer_guide.md](docs/host_viewer_guide.md)
-
-## License
-
-[MIT](LICENSE)
+| File | Contents |
+| :--- | :--- |
+| [docs/architecture.md](docs/architecture.md) | 16×8 DDR3 tiling, 64-tile texture cache, Q11.12 warp math, and UDP protocol |
+| [docs/hardware_config.md](docs/hardware_config.md) | Device parameters, Vivado IP settings, OV5640 registers, and pinout |
+| [docs/bringup.md](docs/bringup.md) | Board wiring, simulation regressions, and Vivado batch build |
+| [docs/host_viewer_guide.md](docs/host_viewer_guide.md) | PC viewer controls (rotation, zoom, HDMI/PC channel split, ZRGB/Z565) |

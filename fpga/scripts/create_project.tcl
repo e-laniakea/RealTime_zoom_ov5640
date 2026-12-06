@@ -19,7 +19,7 @@ set_property -name "target_language" -value "Verilog" -objects $obj
 # Add all RTL Verilog sources
 set rtl_dir [file join $fpga_dir rtl]
 set rtl_files [list]
-foreach sub {top ov5640 scale video video/dvi ddr3 fifo eth eth/arp eth/gmii_to_rgmii eth/udp} {
+foreach sub {top ov5640 scale warp video video/dvi fifo eth eth/arp eth/gmii_to_rgmii eth/udp} {
     foreach f [lsort [glob -nocomplain -directory [file join $rtl_dir $sub] *.v]] {
         lappend rtl_files $f
     }
