@@ -1,0 +1,38 @@
+# Vivado generated project and build outputs
+fpga/prj/
+fpga/sim/out/
+.Xil/
+*.jou
+*.log
+*.str
+*.bit
+*.ltx
+*.bin
+*.mcs
+*.prm
+*.vvp
+*.vcd
+usage_statistics_webtalk.*
+vivado*.backup.*
+
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Runtime captures
+host/received_rgb/
+received_rgb/
+*.png
+!docs/*.png
+*.jpg
+!docs/*.jpg
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+*.rar
+*.zip
