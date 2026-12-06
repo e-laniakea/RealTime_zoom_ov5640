@@ -60,9 +60,20 @@
 | `video_frame_manager` | `fpga/rtl/video/video_frame_manager.v` | `ui_clk` | 单帧捕获/DDR3 行地址映射/动态分辨率锁存/帧释放状态机 |
 | `video_udp_packetizer` | `fpga/rtl/video/video_udp_packetizer.v` | `eth_tx_clk` | 24-bit RGB888 异步 FIFO 转 16B `"ZRGB"` 头 + `≤1440B` UDP 分片 |
 | `video_ctrl_cmd` | `fpga/rtl/video/video_ctrl_cmd.v` | `eth_rx_clk` | UDP 启停（`'1'`/`'0'`）与动态缩放（`"SZ"+W+H`）命令解析 |
-| `ddr3_top` / `ddr3_ctrl` / `ddr3_fifo` | `fpga/rtl/ddr3/*.v` | `ui_clk` + 外部流时钟 | MIG 7 Series Native UI 封装与读写仲裁 |
+| `hdmi_path` | `fpga/rtl/video/hdmi_path.v` | 多域 | 封装 HDMI_B 显示时钟、双帧采集、MIG 仲裁、行扫描与 TMDS 输出 |
+| `hdmi_capture` | `fpga/rtl/video/hdmi_capture.v` | `cam_pclk` / `ui_clk` | 独立 DVP 采集经 `xpm_fifo_async` 打包 256-bit 突发写入 DDR3 双 Bank |
+| `hdmi_mem` | `fpga/rtl/video/hdmi_mem.v` | `ui_clk` | 仲裁 UDP 通路与 HDMI_B 通路对 `mig_7series_0` 的读写访问（基址 `0x0100000`） |
+| `hdmi_scan` | `fpga/rtl/video/hdmi_scan.v` | `65 MHz` 像素时钟 | `1024×768@60Hz` 时序生成、行缓存预取、最近邻缩放与居中窗口输出 |
+| `dvi_transmitter_top` / `dvi_encoder` / `serializer_10_to_1` / `asyn_rst_syn` | `fpga/rtl/video/dvi/*.v` | `65 MHz` / `325 MHz` | 8b/10b TMDS 编码与 `OSERDESE2` 10:1 串化输出至 HDMI_B |
+| `ddr3_top` / `ddr3_ctrl` / `ddr3_fifo` | `fpga/rtl/ddr3/*.v` | `ui_clk` + 外部流时钟 | MIG 7 Series Native UI 封装、HDMI 路径集成与读写仲裁 |
 | `fifo` 系列 | `fpga/rtl/fifo/*.v` | 异步双时钟 | 格雷码指针同步 FWFT 异步 FIFO（用于 DDR3 两侧及 TX 24-bit 通道） |
 | `eth_top` / `eth_ctrl` / `arp/*` / `udp/*` / `gmii_to_rgmii/*` | `fpga/rtl/eth/**/*.v` | `eth_rx_clk` / `eth_tx_clk` | RGMII DDR 收发、ARP 应答、UDP/IPv4 组包与 CRC32 校验 |
+
+### 3.1 HDMI_B 独立双帧显示路径
+
+- **双帧防撕裂缓冲**：`hdmi_capture` 将完整 `640×480` 帧写入 DDR3 的两个独立 512K-word Bank（基址 `28'h0100000`），仅当帧尾 VSYNC 到来且字节数精确匹配时才置位发布信号，并在垂直消隐期与 `hdmi_scan` 完成切帧。
+- **MIG 总线仲裁**：`hdmi_mem` 在 `ui_clk` 域串行仲裁 `ddr3_ctrl`（UDP 通路）与 `hdmi_capture`/`hdmi_scan`（HDMI 通路）的读写命令与数据通道，保证两者互不覆盖且每次读突发不重叠。
+- **XGA 最近邻缩放与居中**：`hdmi_scan` 在 `1024×768@60Hz`（总周期 `1344×806`）时序下，通过两个 `scale_divider` 计算步长并按行预取到 8-Lane Block RAM 行缓存，对 `cfg_w`/`cfg_h`（上限 `1024×768`）做最近邻缩放后居中显示于黑色画布。
 
 ---
 

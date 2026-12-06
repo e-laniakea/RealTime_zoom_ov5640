@@ -11,6 +11,10 @@ module ddr3_top #(
     // control itself runs exclusively in the generated ui_clk domain.
     input  wire                 clk,
     input  wire                 rst_n,
+    input wire hdmi_enable, cam_vsync, cam_href, cfg_toggle,
+    input wire [7:0] cam_d,
+    input wire [11:0] cfg_w,cfg_h,
+    output wire [3:0] tmds_p,tmds_n,
 
     // External FIFO clock domains; resets are active-low.
     input  wire                 wr_fifo_wrclk,
@@ -125,7 +129,16 @@ module ddr3_top #(
     assign dout_vld     = rd_fifo_data_vld;
     assign dout_empty   = rd_fifo_empty;
     assign dout_data_count = rd_fifo_rd_data_count;
-    assign ddr_ready    = ui_rst_n;
+    // Register the calibration/reset qualifier before crossing to cam_pclk.
+    // Keep the controller's local reset independent of this status output.
+    reg ready_ui;
+    always @(posedge ui_clk or negedge rst_n) begin
+        if (!rst_n)
+            ready_ui <= 1'b0;
+        else
+            ready_ui <= init_calib_complete && !ui_clk_sync_rst;
+    end
+    assign ddr_ready    = ready_ui;
     assign ui_clk_o     = ui_clk;
     assign ui_rst_n_o   = ui_rst_n;
 
@@ -164,6 +177,13 @@ module ddr3_top #(
         .read_done          (read_done)
     );
 
+    wire [27:0] ma; wire [2:0] mc; wire men,mwe,mr,mwr,mv;
+    wire [255:0] mw;
+    hdmi_path display(.ref200(clk_ref_i),.rst_n(rst_n),.ui(ui_clk),.ui_rst_n(ui_rst_n),
+        .pclk(wr_fifo_wrclk),.cam_enable(hdmi_enable),.vs_in(cam_vsync),.href(cam_href),.din(cam_d),
+        .width(cfg_w),.height(cfg_h),.cfg_toggle(cfg_toggle),.la(app_addr),.lc(app_cmd),.le(app_en),
+        .lwe(app_wdf_wren),.lw(app_wdf_data),.lr(app_rdy),.lwr(app_wdf_rdy),.lv(app_rd_data_valid),
+        .ma(ma),.mc(mc),.men(men),.mwe(mwe),.mw(mw),.mr(mr),.mwr(mwr),.mv(mv),.md(app_rd_data),.p(tmds_p),.n(tmds_n));
     mig_7series_0 u_mig_7series_0 (
         // Memory interface ports.
         .ddr3_addr              (ddr3_addr),
@@ -184,17 +204,17 @@ module ddr3_top #(
         .ddr3_odt               (ddr3_odt),
 
         // Native application interface.
-        .app_addr               (app_addr),
-        .app_cmd                (app_cmd),
-        .app_en                 (app_en),
-        .app_wdf_data           (app_wdf_data),
-        .app_wdf_end            (app_wdf_end),
-        .app_wdf_wren           (app_wdf_wren),
+        .app_addr               (ma),
+        .app_cmd                (mc),
+        .app_en                 (men),
+        .app_wdf_data           (mw),
+        .app_wdf_end            (mwe),
+        .app_wdf_wren           (mwe),
         .app_rd_data            (app_rd_data),
         .app_rd_data_end        (app_rd_data_end),
-        .app_rd_data_valid      (app_rd_data_valid),
-        .app_rdy                (app_rdy),
-        .app_wdf_rdy            (app_wdf_rdy),
+        .app_rd_data_valid      (mv),
+        .app_rdy                (mr),
+        .app_wdf_rdy            (mwr),
         .app_sr_req             (1'b0),
         .app_ref_req            (1'b0),
         .app_zq_req             (1'b0),

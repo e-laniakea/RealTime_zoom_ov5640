@@ -34,5 +34,6 @@ received_rgb/
 .DS_Store
 Thumbs.db
 .vscode/
+.dide/
 *.rar
 *.zip

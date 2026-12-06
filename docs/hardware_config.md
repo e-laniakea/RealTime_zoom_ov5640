@@ -43,9 +43,14 @@
 
 ### 2.3 `ila_0`（片上逻辑分析仪）
 
-- **采样时钟**：`clk_200m`
+- **采样时钟**：`eth_tx_clk`（千兆链路下 125 MHz，来自 PHY RXC）
 - **采样深度**：`4096`
-- **6 路 1-bit 探针**：`udp_tx_start_en`、`udp_tx_req`、`udp_tx_done`、`transfer_flag`、`cam_init_done`、`ddr_ready`
+- **probe0 到 probe5**：`udp_tx_start_en`、`udp_tx_req`、`udp_tx_done`、`transfer_flag`、`frame_ready_pulse_eth`、`tx_fifo_empty`。先触发 probe4 上升沿确认有新帧，再触发 probe0 上升沿，观察 probe1 请求和 probe2 完成。probe3 为 0 表示暂停；probe5 恒为 1 表示当前没有待发像素，不能单凭此判定摄像头或 DDR 故障。
+
+### 2.4 HDMI_B 显示时钟（`MMCME2_BASE`）与生成时钟约束
+
+- `hdmi_path` 内部例化 `MMCME2_BASE`（输入 `clk_200m`、`DIVCLK_DIVIDE = 4`、`CLKFBOUT_MULT_F = 13.0`），生成 `65.0 MHz` 像素时钟（`CLKOUT0_DIVIDE_F = 10.0`）和 `325.0 MHz` 5× 串化时钟（`CLKOUT1_DIVIDE = 2`），对应 `1024×768@60Hz` XGA 时序。
+- XDC 中显式声明 `create_generated_clock -name sccb_dri_clk`（`u_i2c_dri/dri_clk_reg/Q`，50 分频）以及 `hdmi_path` 跨时钟域异步约束（`set_max_delay -datapath_only 8.0` 与两级同步器入口 `set_false_path`）。
 
 ---
 
@@ -98,3 +103,12 @@
 | `cam_pwdn` | `AB18` | `LVCMOS33` | 掉电控制（常低有效） |
 | `cam_scl` | `N13` | `LVCMOS33` | SCCB 时钟 |
 | `cam_sda` | `R14` | `LVCMOS33` | SCCB 双向数据 |
+
+### 4.4 HDMI_B TMDS 接口
+
+| 信号名 | 引脚（`_p`） | 电平标准 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `tmds_p[0]` / `tmds_n[0]` | `J22` | `TMDS_33` | TMDS 蓝色通道差分对（`_n` 由封装自动配对） |
+| `tmds_p[1]` / `tmds_n[1]` | `K21` | `TMDS_33` | TMDS 绿色通道差分对 |
+| `tmds_p[2]` / `tmds_n[2]` | `H20` | `TMDS_33` | TMDS 红色通道差分对 |
+| `tmds_p[3]` / `tmds_n[3]` | `J20` | `TMDS_33` | TMDS 像素时钟差分对 |

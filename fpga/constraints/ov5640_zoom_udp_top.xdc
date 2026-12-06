@@ -1,5 +1,18 @@
 ###############################################################################
 # Clock constraints
+# HDMI_B direct TMDS: blue, green, red, clock. N mates are inferred.
+set_property IOSTANDARD TMDS_33 [get_ports {tmds_p[*] tmds_n[*]}]
+set_property PACKAGE_PIN J22 [get_ports {tmds_p[0]}]
+set_property PACKAGE_PIN K21 [get_ports {tmds_p[1]}]
+set_property PACKAGE_PIN H20 [get_ports {tmds_p[2]}]
+set_property PACKAGE_PIN J20 [get_ports {tmds_p[3]}]
+# Request and row/bank payload are held until acknowledged. Bound the path
+# to the first sampling stage only; later synchronizer stages remain timed.
+set_max_delay -datapath_only 8.0 -from [get_clocks -of_objects [get_pins u_ddr3_top/display/b_pix/O]] -to [get_pins -regexp {u_ddr3_top/display/(row1_reg\[[0-9]+\]|(dest_ui|front_ui|request_ui)_reg\[0\])/D}]
+# These two single-bit status levels enter explicit two-stage synchronizers.
+# Only their first D pin is asynchronous, not the first-to-second stage path.
+set_false_path -to [get_pins -regexp {u_ddr3_top/display/(ack_pix|pub_pix)_reg\[0\]/D}]
+set_false_path -to [get_pins -regexp {u_ddr3_top/display/release_pix_reg\[[0-2]\]/CLR}]
 ###############################################################################
 
 # sys_clk 已由 clk_wiz_0 自带的 XDC 创建
@@ -9,6 +22,8 @@
 # create_clock -period 20.000 -name sys_clk [get_ports sys_clk]
 
 # RGMII 接收时钟：125 MHz
+create_generated_clock -name sccb_dri_clk -source [get_pins u_i2c_dri/dri_clk_reg/C] -divide_by 50 [get_pins u_i2c_dri/dri_clk_reg/Q]
+
 create_clock -period 8.000 -name eth_rxc [get_ports eth_rxc]
 
 # OV5640 DVP 像素时钟（RGB565 VGA 模式约 42 MHz，按最严 84 MHz / 11.905 ns 约束以兼容高分辨率模式）

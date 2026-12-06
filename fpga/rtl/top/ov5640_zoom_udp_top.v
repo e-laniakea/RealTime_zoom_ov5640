@@ -17,6 +17,7 @@ module ov5640_zoom_udp_top #(
     parameter integer TX_FIFO_DEPTH  = 1024
 ) (
     input  wire        sys_clk,
+    output wire [3:0] tmds_p,tmds_n,
     input  wire        sys_rst_n,
 
     // RGMII PHY interface.
@@ -348,6 +349,10 @@ module ov5640_zoom_udp_top #(
         .ADDR_WIDTH       (ADDR_WIDTH),
         .FIFO_WRITE_DEPTH (DDR_FIFO_DEPTH)
     ) u_ddr3_top (
+        .hdmi_enable         (init_cam_ff2 && ddr_ready_cam_ff2),
+        .cam_vsync(cam_vsync), .cam_href(cam_href), .cam_d(cam_data),
+        .cfg_w(cfg_out_w_eth), .cfg_h(cfg_out_h_eth), .cfg_toggle(cfg_update_toggle),
+        .tmds_p(tmds_p), .tmds_n(tmds_n),
         .clk                 (sys_clk),
         .rst_n               (rst_n),
         .wr_fifo_wrclk       (cam_pclk),
@@ -527,13 +532,13 @@ module ov5640_zoom_udp_top #(
     );
 
     ila_0 u_ila_tx_debug (
-        .clk    (clk_200m),
+        .clk    (eth_tx_clk),
         .probe0 (udp_tx_start_en),
         .probe1 (udp_tx_req),
         .probe2 (udp_tx_done),
         .probe3 (transfer_flag),
-        .probe4 (cam_init_done),
-        .probe5 (ddr_ready)
+        .probe4 (frame_ready_pulse_eth),
+        .probe5 (tx_fifo_empty)
     );
 
     wire unused_capture_busy            = capture_busy;

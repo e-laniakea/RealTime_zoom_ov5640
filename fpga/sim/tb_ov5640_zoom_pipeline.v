@@ -60,6 +60,13 @@ module tb_ov5640_zoom_pipeline;
     reg          app_rd_data_valid = 1'b0;
     reg          app_rdy = 1'b1;
     reg          app_wdf_rdy = 1'b1;
+    // Exercise independent stalls on command and write-data channels.
+    reg [4:0] ready_phase = 0;
+    always @(negedge ui_clk) begin
+        ready_phase <= ready_phase + 1'b1;
+        app_rdy     <= ready_phase[2:0] != 0;
+        app_wdf_rdy <= ready_phase[3:2] != 2'b01;
+    end
 
     wire        write_start;
     wire        write_stop;
@@ -329,6 +336,7 @@ module tb_ov5640_zoom_pipeline;
 
     // Capture decoded UDP packets into frame output file for bit-exact verification.
     integer out_fd;
+    integer packets_fd;
     reg [7:0] pkt_buf [0:2047];
     integer pkt_idx = 0;
     integer completed_frames = 0;
@@ -343,6 +351,9 @@ module tb_ov5640_zoom_pipeline;
             pkt_idx = pkt_idx + 1;
         end
         if (rx_pkt_done) begin
+            for (j = 0; j < pkt_idx; j = j + 1)
+                $fwrite(packets_fd, "%02x", pkt_buf[j]);
+            $fwrite(packets_fd, "\n");
             if (pkt_idx >= 16 &&
                 pkt_buf[0] == 8'h5A && pkt_buf[1] == 8'h52 &&
                 pkt_buf[2] == 8'h47 && pkt_buf[3] == 8'h42) begin
@@ -366,7 +377,7 @@ module tb_ov5640_zoom_pipeline;
             end
             else begin
                 $display("[TB][%0t] ERROR: unexpected UDP payload len=%0d", $time, pkt_idx);
-                $stop;
+                $fatal(1, "Malformed UDP payload");
             end
             pkt_idx = 0;
         end
@@ -428,7 +439,18 @@ module tb_ov5640_zoom_pipeline;
     endtask
 
     initial begin
+        #5000000;
+        $fatal(1, "Pipeline timeout");
+    end
+
+    initial begin
         out_fd = $fopen("sim_rx_rgb.hex", "w");
+        packets_fd = $fopen("packets.hex", "w");
+        if (!out_fd || !packets_fd) $fatal(1, "Cannot create simulation captures");
+    end
+
+`ifndef UVM_PIPELINE
+    initial begin
         rst_n = 1'b0;
         #200;
         rst_n = 1'b1;
@@ -455,8 +477,10 @@ module tb_ov5640_zoom_pipeline;
         #500;
 
         $fclose(out_fd);
+        $fclose(packets_fd);
         $display("[TB] SUCCESS: All 3 frames completed end-to-end!");
         $finish;
     end
+`endif
 
 endmodule

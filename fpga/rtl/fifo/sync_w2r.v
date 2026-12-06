@@ -6,10 +6,10 @@ module sync_w2r #(
     input  [ADDRSIZE:0]     wptr,
     input                   rclk,
     input                   rrst_n,
-    output reg [ADDRSIZE:0] rwptr2
+    (* ASYNC_REG = "TRUE" *) output reg [ADDRSIZE:0] rwptr2
 );
 
-    reg [ADDRSIZE:0] rwptr1;
+    (* ASYNC_REG = "TRUE" *) reg [ADDRSIZE:0] rwptr1;
 
     // Two-flop synchronizer: write-domain Gray pointer -> read domain.
     always @(posedge rclk or negedge rrst_n) begin
