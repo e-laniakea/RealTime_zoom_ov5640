@@ -26,8 +26,8 @@ create_generated_clock -name sccb_dri_clk -source [get_pins u_i2c_dri/dri_clk_re
 # RGMII 接收时钟：125 MHz
 create_clock -period 8.000 -name eth_rxc [get_ports eth_rxc]
 
-# OV5640 DVP 像素时钟（RGB565 VGA 模式约 42 MHz，按最严 84 MHz / 11.905 ns 约束以兼容高分辨率模式）
-create_clock -period 11.905 -name cmos_pclk [get_ports cam_pclk]
+# OV5640 DVP 像素时钟（RGB565 1280x720 at 30 fps, 84 MHz）
+create_clock -period 11.904 -name cmos_pclk [get_ports cam_pclk]
 
 
 ###############################################################################

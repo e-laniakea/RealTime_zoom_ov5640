@@ -8,13 +8,14 @@
 //              increment-only DDA coordinates, a 64-tile on-chip texture cache,
 //              and a 4-stage rounded Q0.8 bilinear pipeline.
 module warp_engine #(
-    parameter integer SRC_W      = 640,
-    parameter integer SRC_H      = 480,
+    parameter integer SRC_W      = 1280,
+    parameter integer SRC_H      = 720,
     parameter integer ADDR_WIDTH = 28,
     parameter integer FRAC_BITS  = 12,
     parameter [ADDR_WIDTH-1:0] SRC_BANK0_BASE = 28'h000_0000,
-    parameter [ADDR_WIDTH-1:0] SRC_BANK1_BASE = 28'h008_0000,
-    parameter [ADDR_WIDTH-1:0] SRC_BANK2_BASE = 28'h010_0000
+    parameter [ADDR_WIDTH-1:0] SRC_BANK1_BASE = 28'h010_0000,
+    parameter [ADDR_WIDTH-1:0] SRC_BANK2_BASE = 28'h020_0000,
+    parameter [ADDR_WIDTH-1:0] SRC_BANK3_BASE = 28'h030_0000
 ) (
     input  wire                  clk,
     input  wire                  rst_n,
@@ -43,7 +44,7 @@ module warp_engine #(
     output reg  [ADDR_WIDTH-1:0] mem_addr,
     output reg  [3:0]            mem_len,
     output reg  [255:0]          mem_wdata,
-    output reg                   mem_wvalid,
+    output wire                  mem_wvalid,
     input  wire                  mem_wready,
     input  wire [255:0]          mem_rdata,
     input  wire                  mem_rvalid,
@@ -55,17 +56,29 @@ module warp_engine #(
     localparam [3:0] ST_INIT_1     = 4'd2;
     localparam [3:0] ST_TILE_START = 4'd3;
     localparam [3:0] ST_ROW_RUN    = 4'd4;
-    localparam [3:0] ST_CACHE_REQ  = 4'd5;
-    localparam [3:0] ST_CACHE_FILL = 4'd6;
-    localparam [3:0] ST_ROW_DRAIN  = 4'd7;
-    localparam [3:0] ST_FLUSH_REQ  = 4'd8;
-    localparam [3:0] ST_FLUSH_SEND = 4'd9;
-    localparam [3:0] ST_FLUSH_WAIT = 4'd10;
+    localparam [3:0] ST_FINISH     = 4'd5;
+
+    // One outstanding memory transaction. Cache hits can issue while
+    // the preceding tile row is draining or being written to the MIG.
+    localparam [2:0] M_IDLE     = 3'd0;
+    localparam [2:0] M_RD_REQ   = 3'd1;
+    localparam [2:0] M_RD_FILL  = 3'd2;
+    localparam [2:0] M_WR_REQ   = 3'd3;
+    localparam [2:0] M_WR_DATA  = 3'd4;
+    localparam [2:0] M_WR_WAIT  = 3'd5;
+    reg [2:0] mem_state;
+    reg [2:0] pack_delay;
+    reg       packed_valid;
+    reg       second_beat;
+    reg [255:0] second_data;
+    // The arbiter can assert ready in the same cycle as a late grant.
+    // Do not let it consume data before the writer has observed grant.
+    assign mem_wvalid = packed_valid && (mem_state == M_WR_DATA);
 
     // Latched job registers
     reg [1:0]            job_src_bank;
     reg                  job_rgb565;
-    reg [ADDR_WIDTH-1:0] job_dst_base;
+    reg [ADDR_WIDTH-1:0] dst_group_base;
     reg [15:0]           job_row_stride;
     reg [11:0]           job_out_w;
     reg [11:0]           job_out_h;
@@ -86,13 +99,10 @@ module warp_engine #(
     reg [3:0]            ly;
     reg [4:0]            lx;          // 0..16
     reg [4:0]            row_px_cnt;  // active pixels in current tile row (1..16)
-    reg [2:0]            drain_cnt;
-    reg [1:0]            flush_beat_idx;
-    reg [1:0]            flush_beats_total;
     reg [ADDR_WIDTH-1:0] dst_row_addr;
 
     // Tile miss state
-    reg [5:0]            miss_tx_reg, miss_ty_reg;
+    reg [6:0]            miss_tx_reg, miss_ty_reg;
     reg                  fill_start;
 
     // 16-pixel output tile-row buffer
@@ -104,7 +114,8 @@ module warp_engine #(
             case (b)
                 2'd0:    src_bank_base_fn = SRC_BANK0_BASE;
                 2'd1:    src_bank_base_fn = SRC_BANK1_BASE;
-                default: src_bank_base_fn = SRC_BANK2_BASE;
+                2'd2:    src_bank_base_fn = SRC_BANK2_BASE;
+                default: src_bank_base_fn = SRC_BANK3_BASE;
             endcase
         end
     endfunction
@@ -123,12 +134,14 @@ module warp_engine #(
                      (y0_s >= 16'sd0) && (y0_s < $signed({4'd0, SRC_H[11:0]}));
 
     wire        cache_hit;
-    wire [5:0]  miss_tx, miss_ty;
+    wire [6:0]  miss_tx, miss_ty;
     wire [23:0] p00, p10, p01, p11;
     wire        fill_done;
 
     wire row_stepping = (state == ST_ROW_RUN) && (lx < row_px_cnt);
     wire lookup_en    = row_stepping && in_bounds;
+    wire start_load   = lookup_en && !cache_hit && (mem_state == M_IDLE);
+    wire start_store  = (state == ST_ROW_RUN) && (lx == row_px_cnt) && (mem_state == M_IDLE);
     wire step_advance = row_stepping && (!in_bounds || cache_hit);
 
     warp_tile_cache #(
@@ -139,8 +152,10 @@ module warp_engine #(
         .rst_n           (rst_n),
         .invalidate_all  (cache_inv),
         .lookup_en       (lookup_en && cache_hit),
-        .x0              (x0_s[9:0]),
-        .y0              (y0_s[8:0]),
+        .x0              (x0_s[10:0]),
+        .y0              (y0_s[9:0]),
+        .need_right      (|px_sx[11:4]),
+        .need_bottom     (|px_sy[11:4]),
         .cache_hit       (cache_hit),
         .miss_tx         (miss_tx),
         .miss_ty         (miss_ty),
@@ -288,25 +303,99 @@ module warp_engine #(
     wire [4:0]  cur_row_px_cnt = (rem_w >= 12'd16) ? 5'd16 : rem_w[4:0];
     wire [11:0] cur_oy = tile_y0 + {8'd0, ly};
 
+    // The last pixel is accepted at least one cycle before start_store.
+    // Three cycles later the whole row is present in row_buf. At that
+    // edge none of the next row's pixels can have reached stage 4 yet.
+    // Keep both packed beats stable even if grant or data ready stalls.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mem_state    <= M_IDLE;
+            mem_req      <= 1'b0;
+            mem_is_write <= 1'b0;
+            mem_addr     <= {ADDR_WIDTH{1'b0}};
+            mem_len      <= 4'd0;
+            packed_valid <= 1'b0;
+            fill_start   <= 1'b0;
+            miss_tx_reg  <= 7'd0;
+            miss_ty_reg  <= 7'd0;
+            pack_delay   <= 3'd0;
+            second_beat  <= 1'b0;
+        end
+        else begin
+            fill_start <= 1'b0;
+            pack_delay <= {pack_delay[1:0], start_store};
+            if (pack_delay[2])
+                packed_valid <= 1'b1;
+            case (mem_state)
+                M_IDLE: begin
+                    if (start_load) begin
+                        miss_tx_reg  <= miss_tx;
+                        miss_ty_reg  <= miss_ty;
+                        fill_start   <= 1'b1;
+                        mem_req      <= 1'b1;
+                        mem_is_write <= 1'b0;
+                        mem_addr     <= src_bank_base_fn(job_src_bank) +
+                                        {{(ADDR_WIDTH-20){1'b0}}, miss_ty, miss_tx, 6'd0};
+                        mem_len      <= 4'd8;
+                        mem_state    <= M_RD_REQ;
+                    end
+                    else if (start_store) begin
+                        mem_req      <= 1'b1;
+                        mem_is_write <= 1'b1;
+                        mem_addr     <= dst_row_addr;
+                        mem_len      <= (!job_rgb565 && row_px_cnt > 5'd8) ? 4'd2 : 4'd1;
+                        second_beat  <= !job_rgb565 && row_px_cnt > 5'd8;
+                        mem_state    <= M_WR_REQ;
+                    end
+                end
+                M_RD_REQ: if (mem_grant) begin
+                    mem_req   <= 1'b0;
+                    mem_state <= M_RD_FILL;
+                end
+                M_RD_FILL: if (fill_done)
+                    mem_state <= M_IDLE;
+                M_WR_REQ: if (mem_grant) begin
+                    mem_req   <= 1'b0;
+                    mem_state <= M_WR_DATA;
+                end
+                M_WR_DATA: if (mem_wvalid && mem_wready) begin
+                    if (second_beat) begin
+                        mem_addr    <= mem_addr + {{(ADDR_WIDTH-4){1'b0}}, 4'd8};
+                        second_beat <= 1'b0;
+                    end
+                    else begin
+                        packed_valid <= 1'b0;
+                        mem_state  <= M_WR_WAIT;
+                    end
+                end
+                M_WR_WAIT: if (mem_done)
+                    mem_state <= M_IDLE;
+                default: mem_state <= M_IDLE;
+            endcase
+        end
+    end
+
+    always @(posedge clk) begin
+        if (pack_delay[2]) begin
+            mem_wdata   <= job_rgb565 ? pack_565_beat : pack_888_beat0;
+            second_data <= pack_888_beat1;
+        end
+        else if ((mem_state == M_WR_DATA) && mem_wvalid && mem_wready && second_beat)
+            mem_wdata <= second_data;
+    end
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state             <= ST_IDLE;
             busy              <= 1'b0;
             done              <= 1'b0;
             cache_inv         <= 1'b0;
-            fill_start        <= 1'b0;
-            mem_req           <= 1'b0;
-            mem_is_write      <= 1'b0;
-            mem_addr          <= {ADDR_WIDTH{1'b0}};
-            mem_len           <= 4'd0;
-            mem_wdata         <= 256'd0;
-            mem_wvalid        <= 1'b0;
             job_src_bank      <= 2'd0;
             job_rgb565        <= 1'b0;
-            job_dst_base      <= {ADDR_WIDTH{1'b0}};
+            dst_group_base    <= {ADDR_WIDTH{1'b0}};
             job_row_stride    <= 16'd0;
-            job_out_w         <= 12'd640;
-            job_out_h         <= 12'd480;
+            job_out_w         <= 12'd1280;
+            job_out_h         <= 12'd720;
             job_a             <= 24'sd4096;
             job_b             <= 24'sd0;
             job_c             <= 24'sd0;
@@ -330,29 +419,20 @@ module warp_engine #(
             ly                <= 4'd0;
             lx                <= 5'd0;
             row_px_cnt        <= 5'd0;
-            drain_cnt         <= 3'd0;
-            flush_beat_idx    <= 2'd0;
-            flush_beats_total <= 2'd1;
             dst_row_addr      <= {ADDR_WIDTH{1'b0}};
-            miss_tx_reg       <= 6'd0;
-            miss_ty_reg       <= 6'd0;
         end
         else begin
             done       <= 1'b0;
             cache_inv  <= 1'b0;
-            fill_start <= 1'b0;
-
             case (state)
                 ST_IDLE: begin
                     busy       <= 1'b0;
-                    mem_req    <= 1'b0;
-                    mem_wvalid <= 1'b0;
                     if (start) begin
                         busy           <= 1'b1;
                         cache_inv      <= 1'b1;
                         job_src_bank   <= src_bank;
                         job_rgb565     <= dst_is_rgb565;
-                        job_dst_base   <= dst_base;
+                        dst_group_base <= dst_base;
                         job_row_stride <= dst_row_stride;
                         job_out_w      <= out_w;
                         job_out_h      <= out_h;
@@ -385,7 +465,7 @@ module warp_engine #(
                                    $signed(prod_cx[28:1]) - $signed(prod_dy[28:1]);
                     tile_x0     <= 12'd0;
                     tile_y0     <= 12'd0;
-                    dst_row_addr <= job_dst_base;
+                    dst_row_addr <= dst_group_base;
                     state       <= ST_TILE_START;
                 end
 
@@ -397,91 +477,19 @@ module warp_engine #(
                     ly         <= 4'd0;
                     lx         <= 5'd0;
                     row_px_cnt <= cur_row_px_cnt;
-                    dst_row_addr <= job_dst_base +
-                                    ({16'd0, tile_y0} * {12'd0, job_row_stride}) +
+                    dst_row_addr <= dst_group_base +
                                     (job_rgb565 ? {16'd0, tile_x0[11:4], 3'b000}
                                                 : {16'd0, tile_x0[11:4], 4'b0000});
                     state      <= ST_ROW_RUN;
                 end
 
                 ST_ROW_RUN: begin
-                    if (lx < row_px_cnt) begin
-                        if (in_bounds && !cache_hit) begin
-                            miss_tx_reg  <= miss_tx;
-                            miss_ty_reg  <= miss_ty;
-                            fill_start   <= 1'b1;
-                            mem_req      <= 1'b1;
-                            mem_is_write <= 1'b0;
-                            mem_addr     <= src_bank_base_fn(job_src_bank) +
-                                            {10'd0, miss_ty, miss_tx, 6'd0};
-                            mem_len      <= 4'd8;
-                            state        <= ST_CACHE_REQ;
-                        end
-                        else begin
-                            lx    <= lx + 1'b1;
-                            px_sx <= px_sx + $signed({{4{job_a[23]}}, job_a});
-                            px_sy <= px_sy + $signed({{4{job_c[23]}}, job_c});
-                        end
+                    if (step_advance) begin
+                        lx    <= lx + 1'b1;
+                        px_sx <= px_sx + $signed({{4{job_a[23]}}, job_a});
+                        px_sy <= px_sy + $signed({{4{job_c[23]}}, job_c});
                     end
-                    else begin
-                        drain_cnt <= 3'd4;
-                        state     <= ST_ROW_DRAIN;
-                    end
-                end
-
-                ST_CACHE_REQ: begin
-                    if (mem_grant) begin
-                        mem_req <= 1'b0;
-                        state   <= ST_CACHE_FILL;
-                    end
-                end
-
-                ST_CACHE_FILL: begin
-                    if (fill_done)
-                        state <= ST_ROW_RUN;
-                end
-
-                ST_ROW_DRAIN: begin
-                    if (drain_cnt != 3'd0) begin
-                        drain_cnt <= drain_cnt - 1'b1;
-                    end
-                    else begin
-                        mem_req           <= 1'b1;
-                        mem_is_write      <= 1'b1;
-                        mem_addr          <= dst_row_addr;
-                        flush_beats_total <= job_rgb565 ? 2'd1 : ((row_px_cnt > 5'd8) ? 2'd2 : 2'd1);
-                        mem_len           <= job_rgb565 ? 4'd1 : ((row_px_cnt > 5'd8) ? 4'd2 : 4'd1);
-                        flush_beat_idx    <= 2'd0;
-                        state             <= ST_FLUSH_REQ;
-                    end
-                end
-
-                ST_FLUSH_REQ: begin
-                    if (mem_grant) begin
-                        mem_req    <= 1'b0;
-                        mem_wdata  <= job_rgb565 ? pack_565_beat : pack_888_beat0;
-                        mem_wvalid <= 1'b1;
-                        state      <= ST_FLUSH_SEND;
-                    end
-                end
-
-                ST_FLUSH_SEND: begin
-                    if (mem_wvalid && mem_wready) begin
-                        if ((flush_beat_idx + 2'd1) >= flush_beats_total) begin
-                            mem_wvalid <= 1'b0;
-                            state      <= ST_FLUSH_WAIT;
-                        end
-                        else begin
-                            flush_beat_idx <= flush_beat_idx + 1'b1;
-                            mem_addr       <= dst_row_addr + {{(ADDR_WIDTH-4){1'b0}}, 4'd8};
-                            mem_wdata      <= pack_888_beat1;
-                            mem_wvalid     <= 1'b1;
-                        end
-                    end
-                end
-
-                ST_FLUSH_WAIT: begin
-                    if (mem_done) begin
+                    else if (start_store) begin
                         if ((ly == 4'd15) || ((cur_oy + 12'd1) >= job_out_h)) begin
                             // Advance to next 16x16 tile
                             if ((tile_x0 + 12'd16) < job_out_w) begin
@@ -491,6 +499,10 @@ module warp_engine #(
                                 state       <= ST_TILE_START;
                             end
                             else if ((tile_y0 + 12'd16) < job_out_h) begin
+                                // Increment by 16 rows instead of multiplying
+                                // tile_y0 by the stride in the tile-start path.
+                                dst_group_base <= dst_group_base +
+                                    {{(ADDR_WIDTH-20){1'b0}}, job_row_stride, 4'd0};
                                 tile_x0     <= 12'd0;
                                 tile_y0     <= tile_y0 + 12'd16;
                                 tile_row_sx <= tile_row_sx + ($signed({{4{job_b[23]}}, job_b}) <<< 4);
@@ -500,9 +512,7 @@ module warp_engine #(
                                 state       <= ST_TILE_START;
                             end
                             else begin
-                                done  <= 1'b1;
-                                busy  <= 1'b0;
-                                state <= ST_IDLE;
+                                state <= ST_FINISH;
                             end
                         end
                         else begin
@@ -516,6 +526,12 @@ module warp_engine #(
                             state        <= ST_ROW_RUN;
                         end
                     end
+                end
+
+                ST_FINISH: if ((mem_state == M_WR_WAIT) && mem_done) begin
+                    done  <= 1'b1;
+                    busy  <= 1'b0;
+                    state <= ST_IDLE;
                 end
 
                 default: state <= ST_IDLE;

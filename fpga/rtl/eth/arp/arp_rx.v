@@ -11,6 +11,7 @@ module arp_rx
    (
     input                clk        , //时钟信号
     input                rst_n      , //复位信号，低电平有效
+    input wire           byte_ce    , // Advance once per GMII byte
                                     
     input                gmii_rx_dv , //GMII输入数据有效信号
     input        [7:0]   gmii_rxd   , //GMII输入数据
@@ -49,8 +50,8 @@ reg    [15:0]  op_data   ; //操作码
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n)
         cur_state <= st_idle;  
-    else
-        cur_state <= next_state;
+    else if (byte_ce)
+        cur_state <= gmii_rx_dv ? next_state : st_idle;
 end
 
 //组合逻辑判断状态转移条件
@@ -114,7 +115,15 @@ always @(posedge clk or negedge rst_n) begin
         src_mac <= 48'd0;
         src_ip <= 32'd0;
     end
-    else begin
+    // A speed change or a truncated packet must not splice the next
+    // preamble into a partially decoded header or payload.
+    else if (byte_ce && !gmii_rx_dv) begin
+        skip_en      <= 1'b0;
+        error_en     <= 1'b0;
+        cnt          <= 5'd0;
+        arp_rx_done  <= 1'b0;
+    end
+    else if (byte_ce) begin
         skip_en <= 1'b0;
         error_en <= 1'b0;  
         arp_rx_done <= 1'b0;

@@ -53,20 +53,14 @@ module tb_ov5640_zoom_pipeline;
         app_wdf_rdy <= (ready_phase[3:2] != 2'b01);
     end
 
-    // 6-bank mapped MIG RAM (32768 x 256-bit words per bank -> zero address aliasing)
+    // Compact each source/HDMI/UDP region for the reduced 64x48 test.
     function [17:0] map_mig_addr;
         input [27:0] a;
         begin
-            if      (a >= 28'h040_0000) map_mig_addr = {3'd5, a[17:3]};
-            else if (a >= 28'h030_0000) map_mig_addr = {3'd4, a[17:3]};
-            else if (a >= 28'h020_0000) map_mig_addr = {3'd3, a[17:3]};
-            else if (a >= 28'h010_0000) map_mig_addr = {3'd2, a[17:3]};
-            else if (a >= 28'h008_0000) map_mig_addr = {3'd1, a[17:3]};
-            else                        map_mig_addr = {3'd0, a[17:3]};
+            map_mig_addr = {(a[23] ? 3'd7 : a[22:20]),a[17:3]};
         end
     endfunction
-
-    reg [255:0] mig_mem [0:196607];
+    reg [255:0] mig_mem [0:262143];
 
     // Decoupled write command & data FIFOs supporting arbitrary arrival order
     reg [27:0]  wr_addr_q [0:63];
@@ -178,6 +172,9 @@ module tb_ov5640_zoom_pipeline;
     wire signed [23:0] warp_a_q, warp_b_q, warp_c_q, warp_d_q;
     wire signed [15:0] warp_cx_q, warp_cy_q;
 
+    wire [1:0]  udp_locked_bank;
+    wire        udp_active_native, udp_tiled;
+    wire [27:0] udp_active_base;
     wire        udp_read_start, udp_frame_ready_tog;
     wire [11:0] udp_active_w_ui, udp_active_h_ui;
     wire        udp_active_fmt_565_ui;
@@ -280,6 +277,7 @@ module tb_ov5640_zoom_pipeline;
         .wr_data(cam_wr_data), .wr_valid(cam_wr_valid), .wr_ready(cam_wr_ready),
         .wr_done_burst(cam_wr_done),
         .lock_read_bank(lock_read_bank), .ready_bank(src_ready_bank),
+        .udp_locked_bank(udp_locked_bank),
         .locked_bank(locked_read_bank), .src_frame_valid(src_frame_valid),
         .frame_published_pulse(src_frame_published)
     );
@@ -290,6 +288,7 @@ module tb_ov5640_zoom_pipeline;
         .hdmi_len(hdmi_len), .hdmi_rdata(hdmi_rdata), .hdmi_rvalid(hdmi_rvalid), .hdmi_done(hdmi_done),
         .cam_req(cam_wr_req), .cam_grant(cam_wr_grant), .cam_addr(cam_wr_addr),
         .cam_wdata(cam_wr_data), .cam_wvalid(cam_wr_valid), .cam_wready(cam_wr_ready), .cam_done(cam_wr_done),
+        .udp_tiled(udp_tiled),
         .udp_req(udp_rd_req), .udp_grant(udp_rd_grant), .udp_addr(udp_rd_addr),
         .udp_len(udp_rd_len), .udp_rdata(udp_rd_rdata), .udp_rvalid(udp_rd_rvalid), .udp_done(udp_rd_done),
         .warp_req(warp_mem_req), .warp_is_write(warp_mem_is_wr), .warp_grant(warp_mem_grant),
@@ -320,6 +319,8 @@ module tb_ov5640_zoom_pipeline;
         .frame_sent_pulse(frame_sent_pulse_ui), .udp_read_start(udp_read_start),
         .udp_frame_ready_toggle(udp_frame_ready_tog),
         .udp_active_w(udp_active_w_ui), .udp_active_h(udp_active_h_ui),
+        .udp_active_native(udp_active_native), .udp_active_base(udp_active_base),
+        .udp_locked_bank(udp_locked_bank),
         .udp_active_fmt_565(udp_active_fmt_565_ui),
         .warp_start(warp_start), .warp_src_bank(warp_src_bank),
         .warp_dst_rgb565(warp_dst_rgb565), .warp_dst_base(warp_dst_base),
@@ -358,6 +359,7 @@ module tb_ov5640_zoom_pipeline;
 
     udp_ddr_reader #(.ADDR_WIDTH(ADDR_WIDTH)) u_udp_reader (
         .clk(ui_clk), .rst_n(rst_n),
+        .native_mode(udp_active_native), .frame_base(udp_active_base), .tiled_read(udp_tiled),
         .start_pulse(udp_read_start), .out_w(udp_active_w_ui), .out_h(udp_active_h_ui),
         .mem_req(udp_rd_req), .mem_grant(udp_rd_grant), .mem_addr(udp_rd_addr),
         .mem_len(udp_rd_len), .mem_rdata(udp_rd_rdata), .mem_rvalid(udp_rd_rvalid), .mem_done(udp_rd_done),
@@ -380,6 +382,7 @@ module tb_ov5640_zoom_pipeline;
     wire [7:0]  gmii_txd;
 
     video_udp_packetizer #(.FIFO_COUNT_WIDTH(11)) u_pkt (
+        .byte_ce(1'b1),
         .clk(eth_clk), .rst_n(rst_n),
         .frame_ready_pulse(frame_ready_pulse_eth),
         .frame_width_in(udp_w_eth_ff2), .frame_height_in(udp_h_eth_ff2),
@@ -416,6 +419,7 @@ module tb_ov5640_zoom_pipeline;
         .DES_MAC   (48'h00_11_22_33_44_55),
         .DES_IP    ({8'd192,8'd168,8'd1,8'd10})
     ) u_udp (
+        .byte_ce(1'b1),
         .rst_n        (rst_n),
         .gmii_rx_clk  (eth_clk),
         .gmii_rx_dv   (gmii_tx_en),

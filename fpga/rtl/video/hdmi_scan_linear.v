@@ -12,8 +12,8 @@ module hdmi_scan_linear #(
     parameter integer H_TOTAL    = 1344,
     parameter integer V_TOTAL    = 806,
     parameter integer ADDR_WIDTH = 28,
-    parameter [ADDR_WIDTH-1:0] BANK0_BASE = 28'h020_0000,
-    parameter [ADDR_WIDTH-1:0] BANK1_BASE = 28'h030_0000
+    parameter [ADDR_WIDTH-1:0] BANK0_BASE = 28'h040_0000,
+    parameter [ADDR_WIDTH-1:0] BANK1_BASE = 28'h050_0000
 ) (
     input  wire                  clk_200m,
     input  wire                  rst_n,
@@ -23,7 +23,7 @@ module hdmi_scan_linear #(
     input  wire                  ui_rst_n,
     input  wire                  published_bank,
     input  wire                  published_valid,
-    output reg                   displayed_bank,
+    (* ASYNC_REG = "TRUE" *) output reg displayed_bank,
 
     // Arbiter client 0 interface (ui_clk)
     output reg                   mem_req,
@@ -108,7 +108,6 @@ module hdmi_scan_linear #(
     // -------------------------------------------------------------------------
     reg        req_tog_pix;
     reg [10:0] req_row_pix;
-    reg        req_bank_sel_pix;
     reg        req_src_bank_pix;
     reg        disp_bank_pix;
     reg        have_frame_pix;
@@ -133,7 +132,6 @@ module hdmi_scan_linear #(
 
     (* ASYNC_REG = "TRUE" *) reg [2:0] req_sync_ui;
     (* ASYNC_REG = "TRUE" *) reg [10:0] req_row_ff1, req_row_ff2;
-    (* ASYNC_REG = "TRUE" *) reg       req_bsel_ff1, req_bsel_ff2;
     (* ASYNC_REG = "TRUE" *) reg       req_src_ff1,  req_src_ff2;
     (* ASYNC_REG = "TRUE" *) reg       disp_bank_ui_ff1;
 
@@ -141,7 +139,6 @@ module hdmi_scan_linear #(
         if (!ui_rst_n) begin
             req_sync_ui      <= 3'd0;
             req_row_ff1      <= 11'd0; req_row_ff2  <= 11'd0;
-            req_bsel_ff1     <= 1'b0;  req_bsel_ff2 <= 1'b0;
             req_src_ff1      <= 1'b0;  req_src_ff2  <= 1'b0;
             disp_bank_ui_ff1 <= 1'b0;
             displayed_bank   <= 1'b0;
@@ -149,7 +146,6 @@ module hdmi_scan_linear #(
         else begin
             req_sync_ui      <= {req_sync_ui[1:0], req_tog_pix};
             req_row_ff1      <= req_row_pix;  req_row_ff2  <= req_row_ff1;
-            req_bsel_ff1     <= req_bank_sel_pix; req_bsel_ff2 <= req_bsel_ff1;
             req_src_ff1      <= req_src_bank_pix; req_src_ff2  <= req_src_ff1;
             disp_bank_ui_ff1 <= disp_bank_pix;
             displayed_bank   <= disp_bank_ui_ff1;
@@ -176,7 +172,10 @@ module hdmi_scan_linear #(
                 HF_IDLE: begin
                     mem_req <= 1'b0;
                     if (req_sync_ui[2] != ack_tog_ui) begin
-                        wr_bank_sel <= req_bsel_ff2;
+                        // Use a single synchronized row for both the DDR
+                        // address and line buffer. Independent synchronizers
+                        // for parity and row[0] can disagree near an edge.
+                        wr_bank_sel <= req_row_ff2[0];
                         wr_beat     <= 6'd0;
                         mem_req     <= 1'b1;
                         mem_addr    <= (req_src_ff2 ? BANK1_BASE : BANK0_BASE) +
@@ -229,7 +228,6 @@ module hdmi_scan_linear #(
             y                <= 11'd0;
             req_tog_pix      <= 1'b0;
             req_row_pix      <= 11'd0;
-            req_bank_sel_pix <= 1'b0;
             req_src_bank_pix <= 1'b0;
             disp_bank_pix    <= 1'b0;
             have_frame_pix   <= 1'b0;
@@ -258,7 +256,6 @@ module hdmi_scan_linear #(
                 if (ack_sync_pix[1] == req_tog_pix) begin
                     req_tog_pix      <= ~req_tog_pix;
                     req_row_pix      <= next_y;
-                    req_bank_sel_pix <= next_y[0];
                     req_src_bank_pix <= disp_bank_pix;
                 end
             end

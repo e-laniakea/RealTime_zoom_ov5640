@@ -3,7 +3,7 @@
 
 set script_dir [file dirname [file normalize [info script]]]
 set fpga_dir   [file normalize [file join $script_dir ..]]
-set prj_file   [file join $fpga_dir prj realtime_zoom_ov5640.xpr]
+set prj_file   [file join [file dirname $fpga_dir] realtime_zoom_ov5640.xpr]
 if {[info exists ::env(ZOOM_BUILD_DIR)]} { set prj_file [file join $::env(ZOOM_BUILD_DIR) realtime_zoom_ov5640.xpr] }
 
 if {![file exists $prj_file]} {
@@ -37,6 +37,8 @@ set mig_dir [get_property IP_OUTPUT_DIR [get_ips mig_7series_0]]
 file mkdir $mig_dir
 file copy -force [file join $fpga_dir ip mig_7series_0 mig_a.prj] $mig_dir
 
+set_property AUTO_INCREMENTAL_CHECKPOINT 0 [get_runs synth_1]
+set_property INCREMENTAL_CHECKPOINT "" [get_runs synth_1]
 reset_run synth_1
 launch_runs synth_1 -jobs 4
 wait_on_run synth_1

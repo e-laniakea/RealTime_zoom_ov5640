@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import math
 import socket
 import struct
@@ -21,28 +22,25 @@ AF_CMD = struct.Struct("!2sBBHHiiiiHH")
 CHUNK_SIZE = 1440
 
 
-def _build_rgb565_lut() -> tuple[bytes, ...]:
-    table: list[bytes] = []
-    for val in range(65536):
-        r5 = (val >> 11) & 0x1F
-        g6 = (val >> 5) & 0x3F
-        b5 = val & 0x1F
-        r8 = (r5 << 3) | (r5 >> 2)
-        g8 = (g6 << 2) | (g6 >> 4)
-        b8 = (b5 << 3) | (b5 >> 2)
-        table.append(bytes((r8, g8, b8)))
-    return tuple(table)
+# Pillow's raw decoder scales the channels to 255. Recover their top
+# 5/6 bits, then replicate the high bits exactly as the FPGA does.
+_EXPAND_5 = [(v & 0xF8) | (v >> 5) for v in range(256)]
+_EXPAND_6 = [(v & 0xFC) | (v >> 6) for v in range(256)]
+_EXPAND_565 = _EXPAND_5 + _EXPAND_6 + _EXPAND_5
 
 
-_RGB565_LUT = _build_rgb565_lut()
+def rgb565_image(payload: bytes, size: tuple[int, int]) -> Image.Image:
+    if len(payload) != size[0] * size[1] * 2:
+        raise ValueError("Invalid RGB565 frame length")
+    # BGR;16 expects the low byte first. The Z565 wire format is big-endian.
+    words = array("H", payload)
+    words.byteswap()
+    return Image.frombytes("RGB", size, words.tobytes(), "raw", "BGR;16").point(_EXPAND_565)
 
 
 def decode_rgb565_to_rgb888(payload: bytes) -> bytes:
     """Convert big-endian RGB565 bytes into packed RGB888 bytes."""
-    count = len(payload) // 2
-    words = struct.unpack(f">{count}H", payload)
-    lut = _RGB565_LUT
-    return b"".join(lut[w] for w in words)
+    return rgb565_image(payload, (len(payload) // 2, 1)).tobytes() if payload else b""
 
 
 def build_affine_command(
@@ -54,8 +52,8 @@ def build_affine_command(
     zoom: float = 1.0,
     rot_enabled: bool = True,
     zoom_enabled: bool = True,
-    src_w: int = 640,
-    src_h: int = 480,
+    src_w: int = 1280,
+    src_h: int = 720,
 ) -> bytes:
     """Build a 28-byte 'AF' affine + pixel-format UDP control packet."""
     eff_angle = angle_deg if rot_enabled else 0.0
@@ -155,8 +153,8 @@ def main() -> None:
 
         use_af = any(v is not None for v in (args.angle, args.zoom, args.format)) or args.target != "both"
         if use_af:
-            w = args.width if args.width is not None else 640
-            h = args.height if args.height is not None else 480
+            w = args.width if args.width is not None else 1280
+            h = args.height if args.height is not None else 720
             angle = args.angle if args.angle is not None else 0.0
             zoom = args.zoom if args.zoom is not None else 1.0
             fmt_565 = args.format == "rgb565"

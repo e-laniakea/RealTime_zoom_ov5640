@@ -31,6 +31,7 @@ module ddr3_mig_arbiter #(
     output reg                   cam_done,
 
     // Client 2: UDP linear reader (burst read)
+    input  wire                  udp_tiled,
     input  wire                  udp_req,
     output reg                   udp_grant,
     input  wire [ADDR_WIDTH-1:0] udp_addr,
@@ -85,6 +86,7 @@ module ddr3_mig_arbiter #(
     reg [8:0] cmd_rem;
     reg [8:0] rcv_rem;
     reg [8:0] wr_rem;
+    reg       step_tile;
     reg       cmd_pending;
     reg       data_pending;
 
@@ -93,6 +95,7 @@ module ddr3_mig_arbiter #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            step_tile    <= 1'b0;
             state        <= ST_IDLE;
             owner        <= CL_HDMI;
             cmd_rem      <= 9'd0;
@@ -131,6 +134,7 @@ module ddr3_mig_arbiter #(
 
             case (state)
                 ST_IDLE: begin
+                    step_tile    <= 1'b0;
                     app_en       <= 1'b0;
                     app_wdf_wren <= 1'b0;
                     app_wdf_end  <= 1'b0;
@@ -153,6 +157,7 @@ module ddr3_mig_arbiter #(
                         state      <= ST_WR_WAIT;
                     end
                     else if (udp_req && (udp_len != 9'd0)) begin
+                        step_tile <= udp_tiled;
                         owner     <= CL_UDP;
                         udp_grant <= 1'b1;
                         app_addr  <= udp_addr;
@@ -215,7 +220,7 @@ module ddr3_mig_arbiter #(
                         end
                         else begin
                             cmd_rem  <= cmd_rem - 1'b1;
-                            app_addr <= app_addr + {{(ADDR_WIDTH-4){1'b0}}, 4'd8};
+                            app_addr <= app_addr + (step_tile ? 28'd64 : 28'd8);
                         end
                     end
                 end

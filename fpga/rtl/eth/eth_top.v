@@ -13,6 +13,8 @@ module eth_top(
     output [3:0]       eth_txd        ,  //RGMII输出数据          
     output             eth_rst_n      ,  //以太网芯片复位信号，低电平有效 
     
+    output wire        byte_ce,
+    output wire        link_ready,
     output             gmii_tx_clk    ,  //GMII发送时钟
     input              udp_tx_start_en,  //以太网开始发送信号   
     input  [7 :0]      tx_data        ,  //以太网待发送数据     
@@ -52,8 +54,10 @@ wire  [47:0]  src_mac       ; //接收到目的MAC地址
 wire  [31:0]  src_ip        ; //接收到目的IP地址    
 wire          arp_tx_en     ; //ARP发送使能信号
 wire          arp_tx_type   ; //ARP发送类型 0:请求  1:应答
-wire  [47:0]  des_mac       ; //发送的目标MAC地址
-wire  [31:0]  des_ip        ; //发送的目标IP地址   
+wire          udp_tx_launch ;
+reg   [47:0]  video_mac;
+reg   [47:0]  arp_pending_mac, arp_reply_mac;
+reg   [31:0]  arp_pending_ip, arp_reply_ip;
 wire          arp_tx_done   ; //ARP发送完成信号
 wire          udp_gmii_tx_en; //UDP GMII输出数据有效信号 
 wire  [7:0]   udp_gmii_txd  ; //UDP GMII输出数据
@@ -62,9 +66,34 @@ wire  [7:0]   udp_gmii_txd  ; //UDP GMII输出数据
 //**                    main code
 //*****************************************************
 
-assign des_mac = src_mac;
-assign des_ip = src_ip;
 assign eth_rst_n = sys_rst_n;
+
+// gmii_to_rgmii ties the two GMII clocks together. Only learn the MAC
+// belonging to the configured viewer. Until then use the original DES_MAC
+// fallback, including broadcast for a direct link without an ARP exchange.
+// ARP replies have their own destination, held stable through launch.
+always @(posedge gmii_rx_clk or negedge sys_rst_n) begin
+    if (!sys_rst_n) begin
+        video_mac       <= DES_MAC;
+        arp_pending_mac <= 48'd0;
+        arp_pending_ip  <= 32'd0;
+        arp_reply_mac   <= 48'd0;
+        arp_reply_ip    <= 32'd0;
+    end else if (byte_ce) begin
+        if (arp_rx_done && src_ip == DES_IP && !src_mac[40] && src_mac != 0)
+            video_mac <= src_mac;
+
+        // Keep the latest pending request separate from the in-flight reply.
+        if (arp_rx_done && !arp_rx_type) begin
+            arp_pending_mac <= src_mac;
+            arp_pending_ip  <= src_ip;
+        end
+        if (arp_tx_en) begin
+            arp_reply_mac <= arp_pending_mac;
+            arp_reply_ip  <= arp_pending_ip;
+        end
+    end
+end
 
 //GMII接口转RGMII接口
 gmii_to_rgmii 
@@ -72,6 +101,9 @@ gmii_to_rgmii
      .IDELAY_VALUE (IDELAY_VALUE)
      )
     u_gmii_to_rgmii(
+    .rst_n         (sys_rst_n),
+    .byte_ce       (byte_ce),
+    .link_ready    (link_ready),
     .idelay_clk    (clk_200m    ),
 
     .gmii_rx_clk   (gmii_rx_clk ),
@@ -99,9 +131,10 @@ arp
     )
    u_arp(
     .rst_n         (sys_rst_n  ),
+    .byte_ce       (byte_ce),
                     
     .gmii_rx_clk   (gmii_rx_clk),
-    .gmii_rx_dv    (gmii_rx_dv ),
+    .gmii_rx_dv    (gmii_rx_dv && link_ready),
     .gmii_rxd      (gmii_rxd   ),
     .gmii_tx_clk   (gmii_tx_clk),
     .gmii_tx_en    (arp_gmii_tx_en ),
@@ -113,8 +146,8 @@ arp
     .src_ip        (src_ip     ),
     .arp_tx_en     (arp_tx_en  ),
     .arp_tx_type   (arp_tx_type),
-    .des_mac       (des_mac    ),
-    .des_ip        (des_ip     ),
+    .des_mac       (arp_reply_mac),
+    .des_ip        (arp_reply_ip ),
     .tx_done       (arp_tx_done)
     );
 
@@ -128,9 +161,10 @@ udp
     )
    u_udp(
     .rst_n         (sys_rst_n   ),  
+    .byte_ce       (byte_ce),
     
     .gmii_rx_clk   (gmii_rx_clk ),           
-    .gmii_rx_dv    (gmii_rx_dv  ),         
+    .gmii_rx_dv    (gmii_rx_dv && link_ready),
     .gmii_rxd      (gmii_rxd    ),                   
     .gmii_tx_clk   (gmii_tx_clk ), 
     .gmii_tx_en    (udp_gmii_tx_en),         
@@ -140,11 +174,11 @@ udp
     .rec_en        (rec_en      ),     
     .rec_data      (rec_data    ),         
     .rec_byte_num  (rec_byte_num),      
-    .tx_start_en   (udp_tx_start_en ),        
+    .tx_start_en   (udp_tx_launch),
     .tx_data       (tx_data     ),         
     .tx_byte_num   (tx_byte_num ),  
-    .des_mac       (des_mac     ),
-    .des_ip        (des_ip      ),    
+    .des_mac       (video_mac   ),
+    .des_ip        (DES_IP      ),
     .tx_done       (udp_tx_done ),        
     .tx_req        (tx_req      )           
     ); 
@@ -153,6 +187,7 @@ udp
 eth_ctrl u_eth_ctrl(
     .clk            (gmii_rx_clk),
     .rst_n          (sys_rst_n),
+    .byte_ce       (byte_ce),
 
     .arp_rx_done    (arp_rx_done   ),
     .arp_rx_type    (arp_rx_type   ),
@@ -163,6 +198,7 @@ eth_ctrl u_eth_ctrl(
     .arp_gmii_txd   (arp_gmii_txd  ),
     
     .udp_tx_start_en(udp_tx_start_en),
+    .udp_tx_launch  (udp_tx_launch),
     .udp_tx_done    (udp_tx_done   ),    
     .udp_gmii_tx_en (udp_gmii_tx_en),
     .udp_gmii_txd   (udp_gmii_txd  ),

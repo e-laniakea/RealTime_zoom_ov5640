@@ -6,8 +6,8 @@
 //              cache with 4 pixel-parity RGB565 BRAM banks (EE/OE/EO/OO) for
 //              single-cycle parallel 4-neighbor read and RGB888 expansion.
 module warp_tile_cache #(
-    parameter integer SRC_W = 640,
-    parameter integer SRC_H = 480
+    parameter integer SRC_W = 1280,
+    parameter integer SRC_H = 720
 ) (
     input  wire         clk,
     input  wire         rst_n,
@@ -17,11 +17,13 @@ module warp_tile_cache #(
 
     // 4-neighbor parallel lookup (all coordinates valid in [0..SRC_W-1], [0..SRC_H-1])
     input  wire         lookup_en,
-    input  wire [9:0]   x0,
-    input  wire [8:0]   y0,
+    input  wire [10:0]  x0,
+    input  wire [9:0]   y0,
+    input  wire         need_right,  // nonzero horizontal interpolation weight
+    input  wire         need_bottom, // nonzero vertical interpolation weight
     output wire         cache_hit,
-    output wire [5:0]   miss_tx,
-    output wire [5:0]   miss_ty,
+    output wire [6:0]   miss_tx,
+    output wire [6:0]   miss_ty,
 
     // Aligned 1 cycle after lookup_en (when cache_hit was 1)
     output reg  [23:0]  p00,
@@ -31,40 +33,41 @@ module warp_tile_cache #(
 
     // Tile fill interface (writes 8 beats of 16 RGB565 pixels into missing tile slot)
     input  wire         fill_start,
-    input  wire [5:0]   fill_tx,
-    input  wire [5:0]   fill_ty,
+    input  wire [6:0]   fill_tx,
+    input  wire [6:0]   fill_ty,
     input  wire         fill_beat_valid,
     input  wire [255:0] fill_beat_data,
     output reg          fill_done
 );
 
-    // 4 parity banks: 64 tiles x 32 pixels per bank = 2048 x 16-bit (1 RAMB36E1 each)
-    (* ram_style = "block" *) reg [15:0] ram_ee [0:2047];
-    (* ram_style = "block" *) reg [15:0] ram_oe [0:2047];
-    (* ram_style = "block" *) reg [15:0] ram_eo [0:2047];
-    (* ram_style = "block" *) reg [15:0] ram_oo [0:2047];
+    // Each bank holds 512 groups of four same-parity RGB565 samples.
+    // The 64-bit simple-dual-port layout uses one RAMB36 per bank.
+    (* ram_style = "block" *) reg [63:0] ram_ee [0:511];
+    (* ram_style = "block" *) reg [63:0] ram_oe [0:511];
+    (* ram_style = "block" *) reg [63:0] ram_eo [0:511];
+    (* ram_style = "block" *) reg [63:0] ram_oo [0:511];
 
-    // Cache directory: 64 slots = {ty[2:0], tx[2:0]}, 6-bit tag = {ty[5:3], tx[5:3]}
+    // Slot {ty[2:0], tx[2:0]}, tag {ty[6:3], tx[6:3]}.
     reg [63:0] tag_valid;
-    reg [5:0]  tag_mem [0:63];
+    reg [7:0]  tag_mem [0:63];
 
     integer idx;
     initial begin
         tag_valid = 64'd0;
         for (idx = 0; idx < 64; idx = idx + 1)
-            tag_mem[idx] = 6'd0;
+            tag_mem[idx] = 8'd0;
     end
 
     // Clamped right/bottom neighbor coordinates
     wire       clamp_x = (x0 == (SRC_W - 1));
     wire       clamp_y = (y0 == (SRC_H - 1));
-    wire [9:0] x1 = clamp_x ? x0 : (x0 + 10'd1);
-    wire [8:0] y1 = clamp_y ? y0 : (y0 + 9'd1);
+    wire [10:0] x1 = clamp_x ? x0 : (x0 + 11'd1);
+    wire [9:0]  y1 = clamp_y ? y0 : (y0 + 10'd1);
 
     // Decompose into (tx, lx) and (ty, ly)
-    wire [5:0] tx0 = x0[9:4], tx1 = x1[9:4];
+    wire [6:0] tx0 = x0[10:4], tx1 = x1[10:4];
     wire [3:0] lx0 = x0[3:0], lx1 = x1[3:0];
-    wire [5:0] ty0 = y0[8:3], ty1 = y1[8:3];
+    wire [6:0] ty0 = y0[9:3], ty1 = y1[9:3];
     wire [2:0] ly0 = y0[2:0], ly1 = y1[2:0];
 
     wire [5:0] slot_00 = {ty0[2:0], tx0[2:0]};
@@ -72,19 +75,23 @@ module warp_tile_cache #(
     wire [5:0] slot_01 = {ty1[2:0], tx0[2:0]};
     wire [5:0] slot_11 = {ty1[2:0], tx1[2:0]};
 
-    wire [5:0] tag_00  = {ty0[5:3], tx0[5:3]};
-    wire [5:0] tag_10  = {ty0[5:3], tx1[5:3]};
-    wire [5:0] tag_01  = {ty1[5:3], tx0[5:3]};
-    wire [5:0] tag_11  = {ty1[5:3], tx1[5:3]};
+    wire [7:0] tag_00  = {ty0[6:3], tx0[6:3]};
+    wire [7:0] tag_10  = {ty0[6:3], tx1[6:3]};
+    wire [7:0] tag_01  = {ty1[6:3], tx0[6:3]};
+    wire [7:0] tag_11  = {ty1[6:3], tx1[6:3]};
 
     wire hit_00 = tag_valid[slot_00] && (tag_mem[slot_00] == tag_00);
-    wire hit_10 = tag_valid[slot_10] && (tag_mem[slot_10] == tag_10);
-    wire hit_01 = tag_valid[slot_01] && (tag_mem[slot_01] == tag_01);
-    wire hit_11 = tag_valid[slot_11] && (tag_mem[slot_11] == tag_11);
+    // Avoid loading neighboring tiles at integral coordinates. Unused
+    // samples are replicated below so an uninitialized BRAM word cannot
+    // propagate X through a zero-weight multiply in simulation.
+    wire hit_10 = !need_right || (tag_valid[slot_10] && (tag_mem[slot_10] == tag_10));
+    wire hit_01 = !need_bottom || (tag_valid[slot_01] && (tag_mem[slot_01] == tag_01));
+    wire hit_11 = !need_right || !need_bottom ||
+                  (tag_valid[slot_11] && (tag_mem[slot_11] == tag_11));
 
     assign cache_hit = hit_00 && hit_10 && hit_01 && hit_11;
     assign miss_tx   = !hit_00 ? tx0 : (!hit_10 ? tx1 : (!hit_01 ? tx0 : tx1));
-    assign miss_ty   = !hit_00 ? ty0 : (!hit_10 ? ty0 : (!hit_01 ? ty1 : ty1));
+    assign miss_ty   = (!hit_00 || !hit_10) ? ty0 : ty1;
 
     // Parity bank BRAM read addresses (11-bit)
     wire [10:0] addr_00 = {slot_00, ly0[2:1], lx0[3:1]};
@@ -118,54 +125,71 @@ module warp_tile_cache #(
     end
 
     // -------------------------------------------------------------------------
-    // Tile fill buffer & BRAM write unpacker
+    // One row (16 pixels) arrives per valid beat. Write its left half
+    // immediately and its right half on the following cycle. Adjacent
+    // rows use disjoint banks, including when the DDR stream has bubbles.
     // -------------------------------------------------------------------------
-    reg [255:0] fill_buf [0:7];
-    reg         filling;
-    reg [3:0]   beats_rcvd;
-    reg [5:0]   unpack_cnt; // 0..63 (row 0..7 x pair 0..7)
-    reg [5:0]   active_tx, active_ty;
-
+    reg        filling, tail_valid, tail_odd;
+    reg [3:0]  beats_rcvd;
+    reg [6:0]  active_tx, active_ty;
+    reg [1:0]  tail_pair;
+    reg [127:0] tail_data;
     wire [5:0] active_slot = {active_ty[2:0], active_tx[2:0]};
-    wire [5:0] active_tag  = {active_ty[5:3], active_tx[5:3]};
+    wire [7:0] active_tag  = {active_ty[6:3], active_tx[6:3]};
 
-    wire [2:0] up_r    = unpack_cnt[5:3];
-    wire [2:0] up_pair = unpack_cnt[2:0];
-    wire       unpack_ready = filling && ({1'b0, up_r} < beats_rcvd);
-    wire [255:0] up_beat = fill_buf[up_r];
+    wire head_valid = fill_beat_valid && filling && (beats_rcvd < 4'd8);
+    wire head_even  = head_valid && !beats_rcvd[0];
+    wire head_odd   = head_valid &&  beats_rcvd[0];
+    wire wr_even    = head_even || (tail_valid && !tail_odd);
+    wire wr_odd     = head_odd  || (tail_valid &&  tail_odd);
+    wire [8:0] head_addr = {active_slot, beats_rcvd[2:1], 1'b0};
+    wire [8:0] tail_addr = {active_slot, tail_pair, 1'b1};
+    wire [8:0] wr_even_addr = head_even ? head_addr : tail_addr;
+    wire [8:0] wr_odd_addr  = head_odd  ? head_addr : tail_addr;
+    wire [127:0] even_half = head_even ? fill_beat_data[255:128] : tail_data;
+    wire [127:0] odd_half  = head_odd  ? fill_beat_data[255:128] : tail_data;
 
-    // Pixel 0 of tile row is at [255:240], pixel 15 at [15:0]
-    wire [15:0] px_even = up_beat[255 - (up_pair * 32) -: 16];
-    wire [15:0] px_odd  = up_beat[239 - (up_pair * 32) -: 16];
-    wire [10:0] wr_addr_cur = {active_slot, up_r[2:1], up_pair[2:0]};
+    // Keep pixel-pair index zero at the least-significant end for read muxes.
+    function [63:0] even_px;
+        input [127:0] row;
+        begin even_px = {row[31:16], row[63:48], row[95:80], row[127:112]}; end
+    endfunction
+    function [63:0] odd_px;
+        input [127:0] row;
+        begin odd_px = {row[15:0], row[47:32], row[79:64], row[111:96]}; end
+    endfunction
 
-    wire wr_en_ee = unpack_ready && !up_r[0];
-    wire wr_en_oe = unpack_ready && !up_r[0];
-    wire wr_en_eo = unpack_ready &&  up_r[0];
-    wire wr_en_oo = unpack_ready &&  up_r[0];
-
+    reg [63:0] word_ee, word_oe, word_eo, word_oo;
+    reg [1:0] lane_ee, lane_oe, lane_eo, lane_oo;
     always @(posedge clk) begin
-        if (fill_beat_valid && filling && (beats_rcvd < 4'd8))
-            fill_buf[beats_rcvd[2:0]] <= fill_beat_data;
+        if (head_valid) begin
+            tail_pair <= beats_rcvd[2:1];
+            tail_odd  <= beats_rcvd[0];
+            tail_data <= fill_beat_data[127:0];
+        end
+        if (wr_even) begin
+            ram_ee[wr_even_addr] <= even_px(even_half);
+            ram_oe[wr_even_addr] <= odd_px(even_half);
+        end
+        if (wr_odd) begin
+            ram_eo[wr_odd_addr] <= even_px(odd_half);
+            ram_oo[wr_odd_addr] <= odd_px(odd_half);
+        end
+        if (lookup_en) begin
+            word_ee <= ram_ee[rd_addr_ee[10:2]];
+            word_oe <= ram_oe[rd_addr_oe[10:2]];
+            word_eo <= ram_eo[rd_addr_eo[10:2]];
+            word_oo <= ram_oo[rd_addr_oo[10:2]];
+            lane_ee <= rd_addr_ee[1:0];
+            lane_oe <= rd_addr_oe[1:0];
+            lane_eo <= rd_addr_eo[1:0];
+            lane_oo <= rd_addr_oo[1:0];
+        end
     end
-
-    reg [15:0] q_ee, q_oe, q_eo, q_oo;
-    always @(posedge clk) begin
-        if (wr_en_ee) ram_ee[wr_addr_cur] <= px_even;
-        if (lookup_en) q_ee <= ram_ee[rd_addr_ee];
-    end
-    always @(posedge clk) begin
-        if (wr_en_oe) ram_oe[wr_addr_cur] <= px_odd;
-        if (lookup_en) q_oe <= ram_oe[rd_addr_oe];
-    end
-    always @(posedge clk) begin
-        if (wr_en_eo) ram_eo[wr_addr_cur] <= px_even;
-        if (lookup_en) q_eo <= ram_eo[rd_addr_eo];
-    end
-    always @(posedge clk) begin
-        if (wr_en_oo) ram_oo[wr_addr_cur] <= px_odd;
-        if (lookup_en) q_oo <= ram_oo[rd_addr_oo];
-    end
+    wire [15:0] q_ee = word_ee[lane_ee * 16 +: 16];
+    wire [15:0] q_oe = word_oe[lane_oe * 16 +: 16];
+    wire [15:0] q_eo = word_eo[lane_eo * 16 +: 16];
+    wire [15:0] q_oo = word_oo[lane_oo * 16 +: 16];
 
     // Metadata aligned with synchronous BRAM read output (1 cycle after lookup_en)
     reg s1_x0_odd, s1_y0_odd, s1_clamp_x, s1_clamp_y;
@@ -179,8 +203,8 @@ module warp_tile_cache #(
         else if (lookup_en) begin
             s1_x0_odd  <= x0_odd;
             s1_y0_odd  <= y0_odd;
-            s1_clamp_x <= clamp_x;
-            s1_clamp_y <= clamp_y;
+            s1_clamp_x <= clamp_x || !need_right;
+            s1_clamp_y <= clamp_y || !need_bottom;
         end
     end
 
@@ -225,51 +249,42 @@ module warp_tile_cache #(
         p11 = rgb565_to_888(raw11);
     end
 
-    // Directory & fill FSM
+    // Publish the tag only after writing the last delayed half-row.
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             tag_valid  <= 64'd0;
             filling    <= 1'b0;
+            tail_valid <= 1'b0;
             beats_rcvd <= 4'd0;
-            unpack_cnt <= 6'd0;
-            active_tx  <= 6'd0;
-            active_ty  <= 6'd0;
+            active_tx  <= 7'd0;
+            active_ty  <= 7'd0;
             fill_done  <= 1'b0;
         end
         else begin
-            fill_done <= 1'b0;
-
+            fill_done  <= 1'b0;
+            tail_valid <= head_valid;
             if (invalidate_all)
                 tag_valid <= 64'd0;
 
             if (fill_start && !filling) begin
                 filling    <= 1'b1;
                 beats_rcvd <= 4'd0;
-                unpack_cnt <= 6'd0;
                 active_tx  <= fill_tx;
                 active_ty  <= fill_ty;
-                // Mark evicting slot invalid until fill finishes
-                tag_valid[ {fill_ty[2:0], fill_tx[2:0]} ] <= 1'b0;
+                tag_valid[{fill_ty[2:0], fill_tx[2:0]}] <= 1'b0;
             end
             else if (filling) begin
-                if (fill_beat_valid && (beats_rcvd < 4'd8))
+                if (head_valid)
                     beats_rcvd <= beats_rcvd + 1'b1;
-
-                if (unpack_ready) begin
-                    if (unpack_cnt == 6'd63) begin
-                        filling               <= 1'b0;
-                        tag_valid[active_slot] <= 1'b1;
-                        tag_mem[active_slot]   <= active_tag;
-                        fill_done             <= 1'b1;
-                    end
-                    else begin
-                        unpack_cnt <= unpack_cnt + 1'b1;
-                    end
+                if (tail_valid && (beats_rcvd == 4'd8)) begin
+                    filling                <= 1'b0;
+                    tag_valid[active_slot] <= 1'b1;
+                    tag_mem[active_slot]   <= active_tag;
+                    fill_done              <= 1'b1;
                 end
             end
         end
     end
-
 endmodule
 
 `default_nettype wire

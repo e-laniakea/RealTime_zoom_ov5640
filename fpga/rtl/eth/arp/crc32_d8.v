@@ -4,6 +4,7 @@
 module crc32_d8(
     input                 clk     ,  //时钟信号
     input                 rst_n   ,  //复位信号，低电平有效
+    input wire           byte_ce    , // Advance once per GMII byte
     input         [7:0]   data    ,  //输入待校验8位数据
     input                 crc_en  ,  //crc使能，开始校验标志
     input                 crc_clr ,  //crc数据复位信号            
@@ -92,9 +93,9 @@ assign crc_next[31] = crc_data[23] ^ crc_data[29] ^ data_t[5];
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n)
         crc_data <= 32'hff_ff_ff_ff;
-    else if(crc_clr)                             //CRC校验值复位
+    else if(byte_ce && crc_clr)                             //CRC校验值复位
         crc_data <= 32'hff_ff_ff_ff;
-    else if(crc_en)
+    else if(byte_ce && crc_en)
         crc_data <= crc_next;
 	else;
 end

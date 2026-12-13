@@ -3,7 +3,7 @@
 
 set script_dir [file dirname [file normalize [info script]]]
 set fpga_dir   [file normalize [file join $script_dir ..]]
-set prj_dir    [file join $fpga_dir prj]
+set prj_dir    [file dirname $fpga_dir]
 if {[info exists ::env(ZOOM_BUILD_DIR)]} { set prj_dir [file normalize $::env(ZOOM_BUILD_DIR)] }
 set prj_name   "realtime_zoom_ov5640"
 set part_name  "xc7a35tfgg484-2"

@@ -155,6 +155,8 @@ def check_sim_outputs(packets_path: Path, hdmi_path: Path) -> None:
 
     for idx, (exp_magic, w, h, a_q, b_q, c_q, d_q, is_565) in enumerate(expected_udp, start=1):
         frame_id, got_w, got_h, rgb_bytes, _src, got_magic = receiver.output.get_nowait()
+        if got_magic == "Z565":
+            rgb_bytes = decode_rgb565_to_rgb888(rgb_bytes)
         assert got_magic == exp_magic, f"frame {idx}: got {got_magic}, exp {exp_magic}"
         assert (got_w, got_h) == (w, h), f"frame {idx}: got {(got_w, got_h)}, exp {(w, h)}"
         exp_rgb = ref_warp_frame(src_grid, w, h, a_q, b_q, c_q, d_q, as_rgb565=is_565)

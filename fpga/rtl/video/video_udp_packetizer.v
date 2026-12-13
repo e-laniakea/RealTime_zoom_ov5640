@@ -7,9 +7,13 @@
 //                - fmt_rgb565 == 0: magic "ZRGB" (0x5A524742), 3 B/px, <= 480 px/pkt (1440 B)
 //                - fmt_rgb565 == 1: magic "Z565" (0x5A353635), 2 B/px, <= 720 px/pkt (1440 B)
 module video_udp_packetizer #(
-    parameter integer FIFO_COUNT_WIDTH = 11
+    parameter integer FIFO_COUNT_WIDTH = 11,
+    // Additional idle byte clocks after each UDP packet. At 125 MHz a full
+    // packet takes 1522 + 144 clocks, or 25.59 ms per 720p RGB888 frame.
+    parameter integer EXTRA_GAP_CYCLES = 144
 ) (
     input  wire                         clk,
+    input  wire                         byte_ce,
     input  wire                         rst_n,
     input  wire                         frame_ready_pulse,
     input  wire [11:0]                  frame_width_in,
@@ -32,6 +36,7 @@ module video_udp_packetizer #(
     localparam integer APP_HEADER_BYTES = 16;
     localparam integer PX_PER_PKT_888   = 480; // 480 * 3 = 1440 B
     localparam integer PX_PER_PKT_565   = 720; // 720 * 2 = 1440 B
+    localparam integer GAP_WIDTH = (EXTRA_GAP_CYCLES > 0) ? $clog2(EXTRA_GAP_CYCLES + 1) : 1;
 
     localparam [1:0] ST_IDLE = 2'd0;
     localparam [1:0] ST_PREP = 2'd1;
@@ -49,17 +54,26 @@ module video_udp_packetizer #(
     reg [31:0] frame_id;
     reg [15:0] request_byte_index;
     reg [1:0]  pixel_byte_phase;
+    reg [GAP_WIDTH-1:0] gap_left;
 
     wire [15:0] px_565 = {fifo_data[23:19], fifo_data[15:10], fifo_data[7:3]};
     wire [1:0]  last_phase = fmt_565_reg ? 2'd1 : 2'd2;
 
-    assign fifo_rd_en = (state == ST_SEND) &&
+    assign fifo_rd_en = byte_ce && (state == ST_SEND) &&
                         (request_byte_index >= APP_HEADER_BYTES) &&
                         udp_tx_req &&
                         (pixel_byte_phase == last_phase) &&
                         !fifo_empty;
 
     wire [15:0] max_px_pkt = fmt_565_reg ? PX_PER_PKT_565[15:0] : PX_PER_PKT_888[15:0];
+
+    // The descriptor CDC produces a single RXC pulse even in 100M mode.
+    // Retain it if the next MAC byte boundary is one cycle away.
+    reg pending_frame;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) pending_frame <= 0;
+        else if (byte_ce) pending_frame <= 0;
+        else if (frame_ready_pulse) pending_frame <= 1;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -78,13 +92,18 @@ module video_udp_packetizer #(
             udp_tx_data        <= 8'd0;
             udp_tx_byte_num    <= 16'd0;
             frame_sent_toggle  <= 1'b0;
+            gap_left           <= 0;
         end
-        else begin
+        else if (byte_ce) begin
             udp_tx_start_en <= 1'b0;
+            if (udp_tx_done)
+                gap_left <= EXTRA_GAP_CYCLES[GAP_WIDTH-1:0];
+            else if (gap_left != 0)
+                gap_left <= gap_left - 1'b1;
 
             case (state)
                 ST_IDLE: begin
-                    if (frame_ready_pulse) begin
+                    if (frame_ready_pulse || pending_frame) begin
                         width_reg        <= {4'd0, frame_width_in};
                         height_reg       <= {4'd0, frame_height_in};
                         fmt_565_reg      <= frame_fmt_rgb565_in;
@@ -105,7 +124,8 @@ module video_udp_packetizer #(
                         chunk_bytes  <= fmt_565_reg ? (remaining_pixels[15:0] << 1)
                                                     : (remaining_pixels[15:0] * 16'd3);
                     end
-                    state <= ST_WAIT;
+                    if (gap_left == 0)
+                        state <= ST_WAIT;
                 end
 
                 ST_WAIT: begin

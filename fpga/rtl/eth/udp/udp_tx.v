@@ -4,6 +4,7 @@
 module udp_tx(    
     input                clk        , //时钟信号
     input                rst_n      , //复位信号，低电平有效
+    input wire           byte_ce    , // Advance once per GMII byte
     
     input                tx_start_en, //以太网开始发送信号
 	input        [ 7:0]  tx_data    , //以太网待发送数据 
@@ -82,7 +83,7 @@ always @(posedge clk or negedge rst_n) begin
         start_en_d1 <= 1'b0;
 		start_en_d2 <= 1'b0;
     end    
-    else begin
+    else if (byte_ce) begin
         start_en_d0 <= tx_start_en;
         start_en_d1 <= start_en_d0;
 		start_en_d2 <= start_en_d1;
@@ -96,7 +97,7 @@ always @(posedge clk or negedge rst_n) begin
         total_num <= 16'd0;
         udp_num <= 16'd0;
     end
-    else begin
+    else if (byte_ce) begin
         if(pos_start_en && cur_state==st_idle) begin
             //数据长度
             tx_data_num <= tx_byte_num;        
@@ -113,7 +114,7 @@ end
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) 
         trig_tx_en <= 1'b0;
-    else
+    else if (byte_ce)
         trig_tx_en <= pos_start_en;
 
 end
@@ -121,7 +122,7 @@ end
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n)
         cur_state <= st_idle;  
-    else
+    else if (byte_ce)
         cur_state <= next_state;
 end
 
@@ -217,7 +218,7 @@ always @(posedge clk or negedge rst_n) begin
         eth_head[12] <= ETH_TYPE[15:8];
         eth_head[13] <= ETH_TYPE[7:0];        
     end
-    else begin
+    else if (byte_ce) begin
         skip_en <= 1'b0;
         crc_en <= 1'b0;
         gmii_tx_en <= 1'b0;
@@ -386,7 +387,7 @@ always @(posedge clk or negedge rst_n) begin
         tx_done <= 1'b0;
         crc_clr <= 1'b0;
     end
-    else begin
+    else if (byte_ce) begin
         tx_done <= tx_done_t;
         crc_clr <= tx_done_t;
     end

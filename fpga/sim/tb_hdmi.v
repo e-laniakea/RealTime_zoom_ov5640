@@ -132,7 +132,7 @@ module tb_hdmi;
         .hdmi_req(hdmi_req), .hdmi_grant(hdmi_grant), .hdmi_addr(hdmi_addr),
         .hdmi_len(hdmi_len), .hdmi_rdata(hdmi_rdata), .hdmi_rvalid(hdmi_rvalid), .hdmi_done(hdmi_done),
         .cam_req(1'b0), .cam_grant(), .cam_addr(28'd0), .cam_wdata(256'd0), .cam_wvalid(1'b0), .cam_wready(), .cam_done(),
-        .udp_req(1'b0), .udp_grant(), .udp_addr(28'd0), .udp_len(9'd0), .udp_rdata(), .udp_rvalid(), .udp_done(),
+        .udp_tiled(1'b0), .udp_req(1'b0), .udp_grant(), .udp_addr(28'd0), .udp_len(9'd0), .udp_rdata(), .udp_rvalid(), .udp_done(),
         .warp_req(1'b0), .warp_is_write(1'b0), .warp_grant(), .warp_addr(28'd0), .warp_len(4'd0),
         .warp_wdata(256'd0), .warp_wvalid(1'b0), .warp_wready(), .warp_rdata(), .warp_rvalid(), .warp_done(),
         .app_addr(app_addr), .app_cmd(app_cmd), .app_en(app_en),

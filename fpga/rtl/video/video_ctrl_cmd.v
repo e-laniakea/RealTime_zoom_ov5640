@@ -9,8 +9,8 @@
 //               + a_q[31:0] + b_q[31:0] + c_q[31:0] + d_q[31:0]
 //               + src_cx_q[15:0] + src_cy_q[15:0] (full affine + format control).
 module video_ctrl_cmd #(
-    parameter [11:0] DEFAULT_OUT_W = 12'd640,
-    parameter [11:0] DEFAULT_OUT_H = 12'd480,
+    parameter [11:0] DEFAULT_OUT_W = 12'd1280,
+    parameter [11:0] DEFAULT_OUT_H = 12'd720,
     parameter [11:0] MIN_OUT_W     = 12'd32,
     parameter [11:0] MAX_OUT_W     = 12'd1920,
     parameter [11:0] MIN_OUT_H     = 12'd24,
@@ -47,6 +47,9 @@ module video_ctrl_cmd #(
 
     reg [7:0] cmd_buf [0:27];
     reg [4:0] byte_idx;
+    // UDP payload bytes are continuous, spaced one or two RXC edges.
+    // Abandon an interrupted command without losing the run/pause state.
+    reg [3:0] idle_count;
 
     function [7:0] eff_b;
         input [4:0] idx;
@@ -85,14 +88,21 @@ module video_ctrl_cmd #(
             af_b_q           <= 24'sd0;
             af_c_q           <= 24'sd0;
             af_d_q           <= 24'sd4096;
-            af_cx_q          <= 16'sd5112; // 319.5 * 16
-            af_cy_q          <= 16'sd3832; // 239.5 * 16
+            af_cx_q          <= 16'sd10232; // 639.5 * 16
+            af_cy_q          <= 16'sd5752; // 359.5 * 16
             af_update_toggle <= 1'b0;
             byte_idx         <= 5'd0;
+            idle_count       <= 0;
             for (k = 0; k < 28; k = k + 1)
                 cmd_buf[k] <= 8'd0;
         end
         else begin
+            if (udp_rec_en || udp_rec_pkt_done)
+                idle_count <= 0;
+            else if (&idle_count)
+                byte_idx <= 0;
+            else
+                idle_count <= idle_count + 1'b1;
             if (udp_rec_en && (byte_idx < 5'd28)) begin
                 cmd_buf[byte_idx] <= udp_rec_data;
                 byte_idx          <= byte_idx + 1'b1;

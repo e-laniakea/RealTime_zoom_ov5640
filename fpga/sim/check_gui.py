@@ -39,6 +39,7 @@ def _send_rgb_packets(
 
 def main() -> None:
     viewer = ZoomViewer(argparse.Namespace(board_ip="127.0.0.1", bind_ip="127.0.0.1", port=0))
+    viewer.withdraw()
     viewer.update()
 
     deadline = time.monotonic() + 2.0

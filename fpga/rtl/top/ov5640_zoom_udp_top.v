@@ -2,7 +2,7 @@
 `default_nettype none
 
 // Module: ov5640_zoom_udp_top
-// Description: Unified OV5640 RGB565 capture -> DDR3 tile triple-buffer ->
+// Description: OV5640 RGB565 capture -> four tiled DDR3 banks ->
 //              single 2D affine warp engine (arbitrary-angle rotation +
 //              stepless bilinear zoom) driving HDMI_B (1024x768@60Hz) and
 //              GE0 RGMII UDP ("ZRGB" RGB888 / "Z565" RGB565) with independent
@@ -12,12 +12,12 @@ module ov5640_zoom_udp_top #(
     parameter [31:0]  BOARD_IP       = {8'd192, 8'd168, 8'd1, 8'd10},
     parameter [47:0]  DES_MAC        = 48'hff_ff_ff_ff_ff_ff,
     parameter [31:0]  DES_IP         = {8'd192, 8'd168, 8'd1, 8'd102},
-    parameter integer IN_WIDTH       = 640,
-    parameter integer IN_HEIGHT      = 480,
+    parameter integer IN_WIDTH       = 1280,
+    parameter integer IN_HEIGHT      = 720,
     parameter integer HDMI_WIDTH     = 1024,
     parameter integer HDMI_HEIGHT    = 768,
-    parameter [11:0]  DEFAULT_UDP_W  = 12'd640,
-    parameter [11:0]  DEFAULT_UDP_H  = 12'd480,
+    parameter [11:0]  DEFAULT_UDP_W  = 12'd1280,
+    parameter [11:0]  DEFAULT_UDP_H  = 12'd720,
     parameter integer TX_FIFO_DEPTH  = 1024
 ) (
     input  wire        sys_clk,
@@ -66,8 +66,8 @@ module ov5640_zoom_udp_top #(
 
     localparam integer ADDR_WIDTH     = 28;
     localparam integer TX_COUNT_WIDTH = $clog2(TX_FIFO_DEPTH + 1);
-    localparam [12:0]  TOTAL_H_PIXEL  = 13'd1896;
-    localparam [12:0]  TOTAL_V_PIXEL  = 13'd984;
+    localparam [12:0]  TOTAL_H_PIXEL  = 13'd1892;
+    localparam [12:0]  TOTAL_V_PIXEL  = 13'd740;
 
     wire clk_50m;
     wire clk_200m;
@@ -85,6 +85,7 @@ module ov5640_zoom_udp_top #(
 
     // Ethernet / UDP signals
     wire        eth_rx_clk;
+    wire        mac_byte_ce, eth_rate_ready;
     wire        eth_tx_clk;
     wire        transfer_flag;
     wire [11:0] sz_out_w_eth, sz_out_h_eth;
@@ -145,7 +146,7 @@ module ov5640_zoom_udp_top #(
     wire [255:0]          warp_mem_wdata, warp_mem_rdata;
     wire                  warp_mem_wvalid, warp_mem_wready, warp_mem_rvalid, warp_mem_done;
 
-    // Triple-buffer, scheduler, and warp engine signals
+    // Four source banks, scheduler, and warp engine signals
     wire        lock_read_bank;
     wire [1:0]  src_ready_bank, locked_read_bank;
     wire        src_frame_valid, src_frame_published;
@@ -161,6 +162,9 @@ module ov5640_zoom_udp_top #(
     wire signed [23:0] warp_a_q, warp_b_q, warp_c_q, warp_d_q;
     wire signed [15:0] warp_cx_q, warp_cy_q;
 
+    wire [1:0]  udp_locked_bank;
+    wire        udp_active_native, udp_tiled;
+    wire [27:0] udp_active_base;
     wire        udp_read_start, udp_frame_ready_tog;
     wire [11:0] udp_active_w_ui, udp_active_h_ui;
     wire        udp_active_fmt_565_ui;
@@ -253,12 +257,19 @@ module ov5640_zoom_udp_top #(
         end
     end
 
+    // Asynchronous assert, synchronized release after both MIG and SCCB are ready.
+    (* ASYNC_REG = "TRUE" *) reg [2:0] cam_reset_pipe;
+    always @(posedge cam_pclk or negedge ui_rst_n) begin
+        if (!ui_rst_n) cam_reset_pipe <= 3'b000;
+        else cam_reset_pipe <= {cam_reset_pipe[1:0], init_cam_ff2 && ddr_ready_cam_ff2};
+    end
+
     cam_tile_capture #(
         .IN_W (IN_WIDTH),
         .IN_H (IN_HEIGHT)
     ) u_cam_capture (
         .cam_pclk              (cam_pclk),
-        .cam_rst_n             (rst_n),
+        .cam_rst_n             (cam_reset_pipe[2]),
         .cam_enable            (ddr_ready_cam_ff2 && init_cam_ff2),
         .cam_vsync             (cam_vsync),
         .cam_href              (cam_href),
@@ -274,6 +285,7 @@ module ov5640_zoom_udp_top #(
         .wr_done_burst         (cam_wr_done),
         .lock_read_bank        (lock_read_bank),
         .ready_bank            (src_ready_bank),
+        .udp_locked_bank(udp_locked_bank),
         .locked_bank           (locked_read_bank),
         .src_frame_valid       (src_frame_valid),
         .frame_published_pulse (src_frame_published)
@@ -340,6 +352,7 @@ module ov5640_zoom_udp_top #(
         .cam_wvalid        (cam_wr_valid),
         .cam_wready        (cam_wr_ready),
         .cam_done          (cam_wr_done),
+        .udp_tiled(udp_tiled),
         .udp_req           (udp_rd_req),
         .udp_grant         (udp_rd_grant),
         .udp_addr          (udp_rd_addr),
@@ -398,7 +411,7 @@ module ov5640_zoom_udp_top #(
 
     always @(posedge ui_clk or negedge ui_rst_n) begin
         if (!ui_rst_n) begin
-            transfer_ui_ff1 <= 1'b1;          transfer_ui_ff2 <= 1'b1;
+            transfer_ui_ff1 <= 1'b0;          transfer_ui_ff2 <= 1'b0;
             sz_w_ui_ff1     <= DEFAULT_UDP_W; sz_w_ui_ff2     <= DEFAULT_UDP_W;
             sz_h_ui_ff1     <= DEFAULT_UDP_H; sz_h_ui_ff2     <= DEFAULT_UDP_H;
             af_mask_ui_ff1  <= 2'b11;         af_mask_ui_ff2  <= 2'b11;
@@ -409,8 +422,8 @@ module ov5640_zoom_udp_top #(
             af_b_ui_ff1     <= 24'sd0;        af_b_ui_ff2     <= 24'sd0;
             af_c_ui_ff1     <= 24'sd0;        af_c_ui_ff2     <= 24'sd0;
             af_d_ui_ff1     <= 24'sd4096;     af_d_ui_ff2     <= 24'sd4096;
-            af_cx_ui_ff1    <= 16'sd5112;     af_cx_ui_ff2    <= 16'sd5112;
-            af_cy_ui_ff1    <= 16'sd3832;     af_cy_ui_ff2    <= 16'sd3832;
+            af_cx_ui_ff1    <= 16'sd10232;     af_cx_ui_ff2    <= 16'sd10232;
+            af_cy_ui_ff1    <= 16'sd5752;     af_cy_ui_ff2    <= 16'sd5752;
         end
         else begin
             transfer_ui_ff1 <= transfer_flag;      transfer_ui_ff2 <= transfer_ui_ff1;
@@ -474,6 +487,8 @@ module ov5640_zoom_udp_top #(
         .udp_frame_ready_toggle (udp_frame_ready_tog),
         .udp_active_w           (udp_active_w_ui),
         .udp_active_h           (udp_active_h_ui),
+        .udp_active_native(udp_active_native), .udp_active_base(udp_active_base),
+        .udp_locked_bank(udp_locked_bank),
         .udp_active_fmt_565     (udp_active_fmt_565_ui),
         .warp_start             (warp_start),
         .warp_src_bank          (warp_src_bank),
@@ -554,6 +569,7 @@ module ov5640_zoom_udp_top #(
     ) u_udp_ddr_reader (
         .clk           (ui_clk),
         .rst_n         (ui_rst_n),
+        .native_mode(udp_active_native), .frame_base(udp_active_base), .tiled_read(udp_tiled),
         .start_pulse   (udp_read_start),
         .out_w         (udp_active_w_ui),
         .out_h         (udp_active_h_ui),
@@ -614,6 +630,7 @@ module ov5640_zoom_udp_top #(
         .FIFO_COUNT_WIDTH (TX_COUNT_WIDTH)
     ) u_video_udp_packetizer (
         .clk                 (eth_tx_clk),
+        .byte_ce             (mac_byte_ce),
         .rst_n               (rst_n),
         .frame_ready_pulse   (frame_ready_pulse_eth),
         .frame_width_in      (udp_w_eth_ff2),
@@ -634,12 +651,12 @@ module ov5640_zoom_udp_top #(
     video_ctrl_cmd #(
         .DEFAULT_OUT_W (DEFAULT_UDP_W),
         .DEFAULT_OUT_H (DEFAULT_UDP_H),
-        .AUTO_START    (1'b1)
+        .AUTO_START    (1'b0)
     ) u_video_ctrl_cmd (
         .clk               (eth_rx_clk),
         .rst_n             (rst_n),
-        .udp_rec_pkt_done  (udp_rec_pkt_done),
-        .udp_rec_en        (udp_rec_en),
+        .udp_rec_pkt_done  (udp_rec_pkt_done && mac_byte_ce && eth_rate_ready),
+        .udp_rec_en        (udp_rec_en && mac_byte_ce && eth_rate_ready),
         .udp_rec_data      (udp_rec_data),
         .udp_rec_byte_num  (udp_rec_byte_num),
         .transfer_flag     (transfer_flag),
@@ -665,6 +682,8 @@ module ov5640_zoom_udp_top #(
         .DES_MAC   (DES_MAC),
         .DES_IP    (DES_IP)
     ) u_eth_top (
+        .byte_ce         (mac_byte_ce),
+        .link_ready      (eth_rate_ready),
         .sys_rst_n       (rst_n),
         .clk_200m        (clk_200m),
         .eth_rxc         (eth_rxc),

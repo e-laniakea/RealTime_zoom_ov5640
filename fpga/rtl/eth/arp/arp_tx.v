@@ -4,6 +4,7 @@
 module arp_tx( 
     input                clk        , //时钟信号
     input                rst_n      , //复位信号，低电平有效
+    input wire           byte_ce    , // Advance once per GMII byte
     
     input                arp_tx_en  , //ARP发送使能信号
     input                arp_tx_type, //ARP发送类型 0:请求  1:应答
@@ -70,7 +71,7 @@ always @(posedge clk or negedge rst_n) begin
         tx_en_d1 <= 1'b0;
 		tx_en_d2 <= 1'b0;
     end    
-    else begin
+    else if (byte_ce) begin
         tx_en_d0 <= arp_tx_en;
         tx_en_d1 <= tx_en_d0;
 		tx_en_d2 <= tx_en_d1;
@@ -81,7 +82,7 @@ end
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n)
         cur_state <= st_idle;  
-    else
+    else if (byte_ce)
         cur_state <= next_state;
 end
 
@@ -189,7 +190,7 @@ always @(posedge clk or negedge rst_n) begin
         arp_data[26] <= DES_IP[15:8];
         arp_data[27] <= DES_IP[7:0];
     end
-    else begin
+    else if (byte_ce) begin
         skip_en <= 1'b0;
         crc_en <= 1'b0;
         gmii_tx_en <= 1'b0;
@@ -299,7 +300,7 @@ always @(posedge clk or negedge rst_n) begin
         tx_done <= 1'b0;
         crc_clr <= 1'b0;
     end
-    else begin
+    else if (byte_ce) begin
         tx_done <= tx_done_t;
         crc_clr <= tx_done_t;
     end

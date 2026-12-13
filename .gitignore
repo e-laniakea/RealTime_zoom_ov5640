@@ -1,6 +1,18 @@
 # Vivado generated project and build outputs
 fpga/prj/
 fpga/sim/out/
+/sim_out/
+/realtime_zoom_ov5640.xpr
+/realtime_zoom_ov5640.*/
+*.dcp
+*.wdb
+*.wlf
+*.rpt
+*.rpx
+*.pb
+*.backup.*
+/release_*/
+/backup_before_*/
 .Xil/
 *.jou
 *.log

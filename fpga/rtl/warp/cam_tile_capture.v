@@ -4,14 +4,15 @@
 // Module: cam_tile_capture
 // Description: Captures OV5640 8-bit DVP RGB565 frames into an 8-row ping-pong
 //              strip buffer (cam_pclk) and flushes 16x8 tiles sequentially to
-//              DDR3 triple-buffer banks (ui_clk).
+//              DDR3 four-buffer banks (ui_clk).
 module cam_tile_capture #(
-    parameter integer IN_W       = 640,
-    parameter integer IN_H       = 480,
+    parameter integer IN_W       = 1280,
+    parameter integer IN_H       = 720,
     parameter integer ADDR_WIDTH = 28,
     parameter [ADDR_WIDTH-1:0] BANK0_BASE = 28'h000_0000,
-    parameter [ADDR_WIDTH-1:0] BANK1_BASE = 28'h008_0000,
-    parameter [ADDR_WIDTH-1:0] BANK2_BASE = 28'h010_0000
+    parameter [ADDR_WIDTH-1:0] BANK1_BASE = 28'h010_0000,
+    parameter [ADDR_WIDTH-1:0] BANK2_BASE = 28'h020_0000,
+    parameter [ADDR_WIDTH-1:0] BANK3_BASE = 28'h030_0000
 ) (
     // Camera DVP domain
     input  wire                  cam_pclk,
@@ -34,62 +35,70 @@ module cam_tile_capture #(
     input  wire                  wr_ready,
     input  wire                  wr_done_burst,
 
-    // Triple-buffer handshake with warp_scheduler (ui_clk)
+    // Four-buffer handshake with warp_scheduler (ui_clk)
     input  wire                  lock_read_bank,
+    input  wire [1:0]            udp_locked_bank,
     output reg  [1:0]            ready_bank,
     output reg  [1:0]            locked_bank,
     output reg                   src_frame_valid,
     output reg                   frame_published_pulse
 );
 
-    localparam integer TILES_X     = IN_W / 16;
-    localparam integer TILES_Y     = IN_H / 8;
-    localparam integer STRIP_BEATS = TILES_X * 8; // 320 beats per 8-row strip
+    // Seven-bit tile coordinates, each strip occupies a 1024-beat half.
+    // 720p uses 80 x 90 tiles and 640 beats per half.
+    localparam integer TILES_X = IN_W / 16;
+    localparam integer TILES_Y = IN_H / 8;
 
-    // -------------------------------------------------------------------------
-    // Dual-clock 8-row ping-pong strip buffer: 1024 x 256-bit (8 x RAMB36)
-    // -------------------------------------------------------------------------
-    (* ram_style = "block" *) reg [255:0] strip_mem [0:1023];
+    // synthesis translate_off
+    initial begin
+        if (IN_W < 16 || IN_W > 2048 || IN_W % 16 ||
+            IN_H < 8  || IN_H > 1024 || IN_H % 8)
+            $error("Source geometry must fit 128 x 128 whole 16 x 8 tiles");
+    end
+    // synthesis translate_on
 
-    // Camera domain capture state
-    reg        vsync_d;
-    reg        href_d;
-    reg        active;
-    reg        bad;
-    reg        phase;
-    reg [7:0]  hi_byte;
-    reg [3:0]  lane;
+    (* ram_style = "block" *) reg [255:0] strip_mem [0:2047];
+
+    // Capture all DVP pins on the same edge before any control or packing.
+    (* IOB = "TRUE" *) reg [7:0] data_i;
+    (* IOB = "TRUE" *) reg vsync_i, href_i;
+    always @(posedge cam_pclk) begin
+        data_i  <= cam_data;
+        vsync_i <= cam_vsync;
+        href_i  <= cam_href;
+    end
+
+    reg vsync_d, href_d, active, bad, phase;
+    reg [7:0] hi_byte;
     reg [239:0] pack_shift;
-    reg [10:0] col_cnt;
+    reg [11:0] col_cnt;
     reg [10:0] row_cnt;
-    reg [5:0]  tx_cnt;
-    reg [5:0]  ty_cnt;
-    reg [2:0]  row_in_strip;
-    reg        wr_strip_bank;
-
-    reg        strip_wr_en;
-    reg [9:0]  strip_wr_addr;
+    reg strip_wr_en;
+    reg [10:0] strip_wr_addr;
     reg [255:0] strip_wr_data;
 
-    // CDC toggles: cam_pclk -> ui_clk
-    reg        strip_ready_tog;
-    reg        strip_ready_bank;
-    reg [5:0]  strip_ready_ty;
-    reg        frame_done_tog;
-    reg        frame_done_ok;
-
-    // CDC status back from ui_clk -> cam_pclk
-    reg        ui_flush_busy_reg;
-    (* ASYNC_REG = "TRUE" *) reg ui_busy_cam_ff1, ui_busy_cam_ff2;
+    // Only one submitted strip at a time. The camera can fill the opposite
+    // half while the arbiter drains the previous half. Do not reuse a half
+    // or change the CDC metadata until the last DDR burst is acknowledged.
+    reg strip_ready_tog, strip_ack;
+    reg [6:0] strip_ready_ty;
+    reg frame_done_tog, frame_ack, frame_done_ok, end_waiting;
+    (* ASYNC_REG = "TRUE" *) reg strip_ack_ff1, strip_ack_ff2;
+    (* ASYNC_REG = "TRUE" *) reg frame_ack_ff1, frame_ack_ff2;
+    wire strip_busy = (strip_ack_ff2 != strip_ready_tog);
+    wire frame_busy = (frame_ack_ff2 != frame_done_tog);
+    wire line_end = href_d && !href_i;
+    wire strip_end = line_end && (row_cnt[2:0] == 3'd7);
+    wire line_error = (col_cnt != IN_W) || phase || (row_cnt >= IN_H);
 
     always @(posedge cam_pclk or negedge cam_rst_n) begin
         if (!cam_rst_n) begin
-            ui_busy_cam_ff1 <= 1'b0;
-            ui_busy_cam_ff2 <= 1'b0;
+            strip_ack_ff1 <= 0; strip_ack_ff2 <= 0;
+            frame_ack_ff1 <= 0; frame_ack_ff2 <= 0;
         end
         else begin
-            ui_busy_cam_ff1 <= ui_flush_busy_reg;
-            ui_busy_cam_ff2 <= ui_busy_cam_ff1;
+            strip_ack_ff1 <= strip_ack; strip_ack_ff2 <= strip_ack_ff1;
+            frame_ack_ff1 <= frame_ack; frame_ack_ff2 <= frame_ack_ff1;
         end
     end
 
@@ -98,119 +107,93 @@ module cam_tile_capture #(
             strip_mem[strip_wr_addr] <= strip_wr_data;
     end
 
-    wire [15:0] cur_rgb565 = {hi_byte, cam_data};
-
     always @(posedge cam_pclk or negedge cam_rst_n) begin
         if (!cam_rst_n) begin
-            vsync_d          <= 1'b0;
-            href_d           <= 1'b0;
-            active           <= 1'b0;
-            bad              <= 1'b0;
-            phase            <= 1'b0;
-            hi_byte          <= 8'd0;
-            lane             <= 4'd0;
-            pack_shift       <= 240'd0;
-            col_cnt          <= 11'd0;
-            row_cnt          <= 11'd0;
-            tx_cnt           <= 6'd0;
-            ty_cnt           <= 6'd0;
-            row_in_strip     <= 3'd0;
-            wr_strip_bank    <= 1'b0;
-            strip_wr_en      <= 1'b0;
-            strip_wr_addr    <= 10'd0;
-            strip_wr_data    <= 256'd0;
-            strip_ready_tog  <= 1'b0;
-            strip_ready_bank <= 1'b0;
-            strip_ready_ty   <= 6'd0;
-            frame_done_tog   <= 1'b0;
-            frame_done_ok    <= 1'b0;
+            vsync_d         <= 0;
+            href_d          <= 0;
+            active          <= 0;
+            bad             <= 0;
+            phase           <= 0;
+            hi_byte         <= 0;
+            pack_shift      <= 0;
+            col_cnt         <= 0;
+            row_cnt         <= 0;
+            strip_wr_en     <= 0;
+            strip_wr_addr   <= 0;
+            strip_wr_data   <= 0;
+            strip_ready_tog <= 0;
+            strip_ready_ty  <= 0;
+            frame_done_tog  <= 0;
+            frame_done_ok   <= 0;
+            end_waiting     <= 0;
         end
         else begin
-            vsync_d     <= cam_vsync;
-            href_d      <= cam_href;
-            strip_wr_en <= 1'b0;
+            vsync_d <= vsync_i;
+            href_d  <= href_i;
+            strip_wr_en <= 0;
 
-            if (vsync_d && !cam_vsync) begin
-                // Frame start (falling edge of VSYNC)
-                active       <= cam_enable;
-                bad          <= 1'b0;
-                phase        <= 1'b0;
-                lane         <= 4'd0;
-                col_cnt      <= 11'd0;
-                row_cnt      <= 11'd0;
-                tx_cnt       <= 6'd0;
-                ty_cnt       <= 6'd0;
-                row_in_strip <= 3'd0;
+            // Serializing the last-strip ACK and the frame notification
+            // prevents publication before the last strip, even if HREF and
+            // VSYNC change together. A prolonged stall skips whole frames.
+            if (end_waiting && !strip_busy) begin
+                frame_done_tog <= ~frame_done_tog;
+                end_waiting    <= 0;
+            end
+
+            if (vsync_d && !vsync_i) begin
+                active  <= cam_enable && !end_waiting && !frame_busy && !strip_busy;
+                bad     <= 0;
+                phase   <= href_i;
+                hi_byte <= data_i;
+                col_cnt <= 0;
+                row_cnt <= 0;
             end
             else if (active) begin
-                if (!cam_href && href_d) begin
-                    // Line end
-                    if ((col_cnt != IN_W[10:0]) || phase || (row_cnt >= IN_H[10:0]))
-                        bad <= 1'b1;
+                if (!cam_enable)
+                    bad <= 1;
 
-                    col_cnt <= 11'd0;
-                    tx_cnt  <= 6'd0;
-                    lane    <= 4'd0;
-                    phase   <= 1'b0;
+                if (line_end) begin
+                    if (line_error || (strip_end && strip_busy))
+                        bad <= 1;
+
+                    col_cnt <= 0;
+                    phase   <= 0;
                     row_cnt <= row_cnt + 1'b1;
-
-                    if (row_in_strip == 3'd7) begin
-                        if (ui_busy_cam_ff2)
-                            bad <= 1'b1;
-                        strip_ready_bank <= wr_strip_bank;
-                        strip_ready_ty   <= ty_cnt;
-                        strip_ready_tog  <= ~strip_ready_tog;
-                        wr_strip_bank    <= ~wr_strip_bank;
-                        row_in_strip     <= 3'd0;
-                        ty_cnt           <= ty_cnt + 1'b1;
-                    end
-                    else begin
-                        row_in_strip <= row_in_strip + 1'b1;
+                    if (strip_end && !bad && !line_error && !strip_busy) begin
+                        strip_ready_ty  <= row_cnt[9:3];
+                        strip_ready_tog <= ~strip_ready_tog;
                     end
                 end
 
-                if (!cam_vsync && cam_href) begin
+                if (!vsync_i && href_i && !bad) begin
                     phase <= ~phase;
-                    if (!phase) begin
-                        hi_byte <= cam_data;
-                    end
+                    if (!phase)
+                        hi_byte <= data_i;
                     else begin
-                        if ((col_cnt >= IN_W[10:0]) || (row_cnt >= IN_H[10:0]))
-                            bad <= 1'b1;
+                        if ((col_cnt >= IN_W) || (row_cnt >= IN_H))
+                            bad <= 1;
+                        else if (col_cnt[3:0] == 4'd15) begin
+                            strip_wr_en   <= 1;
+                            strip_wr_addr <= {strip_ready_tog, col_cnt[10:4], row_cnt[2:0]};
+                            strip_wr_data <= {pack_shift, hi_byte, data_i};
+                        end
+                        else
+                            pack_shift <= {pack_shift[223:0], hi_byte, data_i};
                         col_cnt <= col_cnt + 1'b1;
-
-                        if (lane == 4'd15) begin
-                            if ((row_cnt < IN_H[10:0]) && (tx_cnt < TILES_X[5:0])) begin
-                                strip_wr_en   <= 1'b1;
-                                strip_wr_addr <= {wr_strip_bank, 9'd0} +
-                                                 ({4'd0, tx_cnt} * 10'd8) +
-                                                 {7'd0, row_in_strip};
-                                strip_wr_data <= {pack_shift, cur_rgb565};
-                            end
-                            lane   <= 4'd0;
-                            tx_cnt <= tx_cnt + 1'b1;
-                        end
-                        else begin
-                            pack_shift <= {pack_shift[223:0], cur_rgb565};
-                            lane       <= lane + 1'b1;
-                        end
                     end
                 end
 
-                if (!cam_vsync && !cam_href) begin
-                    // Idle between lines
-                end
-
-                if (!vsync_d && cam_vsync) begin
-                    active        <= 1'b0;
-                    frame_done_ok <= !bad && (row_cnt == IN_H[10:0]);
-                    frame_done_tog <= ~frame_done_tog;
+                if (!vsync_d && vsync_i) begin
+                    active <= 0;
+                    end_waiting <= 1;
+                    frame_done_ok <= cam_enable && !bad && !href_i &&
+                        (line_end ? (!line_error && !strip_busy && (row_cnt == IN_H-1))
+                                  : (row_cnt == IN_H));
                 end
             end
         end
     end
 
-    // -------------------------------------------------------------------------
     // ui_clk domain: flush 16x8 tiles via MIG arbiter & swap triple buffer
     // -------------------------------------------------------------------------
     wire strip_ready_pulse_ui;
@@ -232,18 +215,15 @@ module cam_tile_capture #(
         .dst_level    ()
     );
 
-    (* ASYNC_REG = "TRUE" *) reg       s_bank_ff1, s_bank_ff2;
-    (* ASYNC_REG = "TRUE" *) reg [5:0] s_ty_ff1,   s_ty_ff2;
+    (* ASYNC_REG = "TRUE" *) reg [6:0] s_ty_ff1,   s_ty_ff2;
     (* ASYNC_REG = "TRUE" *) reg       f_ok_ff1,   f_ok_ff2;
 
     always @(posedge ui_clk or negedge ui_rst_n) begin
         if (!ui_rst_n) begin
-            s_bank_ff1 <= 1'b0; s_bank_ff2 <= 1'b0;
-            s_ty_ff1   <= 6'd0; s_ty_ff2   <= 6'd0;
+            s_ty_ff1   <= 7'd0; s_ty_ff2   <= 7'd0;
             f_ok_ff1   <= 1'b0; f_ok_ff2   <= 1'b0;
         end
         else begin
-            s_bank_ff1 <= strip_ready_bank; s_bank_ff2 <= s_bank_ff1;
             s_ty_ff1   <= strip_ready_ty;   s_ty_ff2   <= s_ty_ff1;
             f_ok_ff1   <= frame_done_ok;    f_ok_ff2   <= f_ok_ff1;
         end
@@ -255,7 +235,8 @@ module cam_tile_capture #(
             case (b)
                 2'd0:    bank_base_fn = BANK0_BASE;
                 2'd1:    bank_base_fn = BANK1_BASE;
-                default: bank_base_fn = BANK2_BASE;
+                2'd2:    bank_base_fn = BANK2_BASE;
+                default: bank_base_fn = BANK3_BASE;
             endcase
         end
     endfunction
@@ -263,13 +244,16 @@ module cam_tile_capture #(
     function [1:0] pick_free_bank;
         input [1:0] a;
         input [1:0] b;
+        input [1:0] c;
         begin
-            if ((a != 2'd0) && (b != 2'd0))
+            if ((a != 2'd0) && (b != 2'd0) && (c != 2'd0))
                 pick_free_bank = 2'd0;
-            else if ((a != 2'd1) && (b != 2'd1))
+            else if ((a != 2'd1) && (b != 2'd1) && (c != 2'd1))
                 pick_free_bank = 2'd1;
-            else
+            else if ((a != 2'd2) && (b != 2'd2) && (c != 2'd2))
                 pick_free_bank = 2'd2;
+            else
+                pick_free_bank = 2'd3;
         end
     endfunction
 
@@ -283,14 +267,14 @@ module cam_tile_capture #(
 
     reg [2:0]  fl_state;
     reg        fl_strip_bank;
-    reg [5:0]  fl_ty;
-    reg [5:0]  fl_tx;
+    reg [6:0]  fl_ty;
+    reg [6:0]  fl_tx;
     reg [2:0]  fl_r;
     reg [1:0]  write_bank;
-    reg        pending_frame_done;
-    reg        pending_frame_ok;
+    reg [7:0]  strips_done;
+    reg        strip_sequence_error;
 
-    reg [9:0]  strip_rd_addr;
+    reg [10:0] strip_rd_addr;
     reg [255:0] strip_rd_data;
 
     always @(posedge ui_clk) begin
@@ -301,22 +285,23 @@ module cam_tile_capture #(
         if (!ui_rst_n) begin
             fl_state              <= FL_IDLE;
             fl_strip_bank         <= 1'b0;
-            fl_ty                 <= 6'd0;
-            fl_tx                 <= 6'd0;
+            fl_ty                 <= 7'd0;
+            fl_tx                 <= 7'd0;
             fl_r                  <= 3'd0;
             write_bank            <= 2'd0;
             ready_bank            <= 2'd1;
             locked_bank           <= 2'd2;
             src_frame_valid       <= 1'b0;
             frame_published_pulse <= 1'b0;
-            pending_frame_done    <= 1'b0;
-            pending_frame_ok      <= 1'b0;
-            ui_flush_busy_reg     <= 1'b0;
+            strip_ack             <= 0;
+            frame_ack             <= 0;
+            strips_done           <= 0;
+            strip_sequence_error  <= 0;
             wr_req                <= 1'b0;
             wr_addr               <= {ADDR_WIDTH{1'b0}};
             wr_data               <= 256'd0;
             wr_valid              <= 1'b0;
-            strip_rd_addr         <= 10'd0;
+            strip_rd_addr         <= 11'd0;
         end
         else begin
             frame_published_pulse <= 1'b0;
@@ -324,34 +309,32 @@ module cam_tile_capture #(
             if (lock_read_bank)
                 locked_bank <= ready_bank;
 
-            if (frame_done_pulse_ui) begin
-                pending_frame_done <= 1'b1;
-                pending_frame_ok   <= f_ok_ff2;
-            end
-
             case (fl_state)
                 FL_IDLE: begin
-                    wr_req            <= 1'b0;
-                    wr_valid          <= 1'b0;
-                    ui_flush_busy_reg <= 1'b0;
+                    wr_req   <= 0;
+                    wr_valid <= 0;
 
                     if (strip_ready_pulse_ui) begin
-                        fl_strip_bank     <= s_bank_ff2;
-                        fl_ty             <= s_ty_ff2;
-                        fl_tx             <= 6'd0;
-                        fl_r              <= 3'd0;
-                        strip_rd_addr     <= {s_bank_ff2, 9'd0};
-                        ui_flush_busy_reg <= 1'b1;
-                        fl_state          <= FL_PREFETCH;
+                        // strip_ack still identifies the half just submitted.
+                        if (strips_done != {1'b0, s_ty_ff2})
+                            strip_sequence_error <= 1;
+                        fl_strip_bank <= strip_ack;
+                        fl_ty         <= s_ty_ff2;
+                        fl_tx         <= 0;
+                        fl_r          <= 0;
+                        strip_rd_addr <= {strip_ack, 10'd0};
+                        fl_state      <= FL_PREFETCH;
                     end
-                    else if (pending_frame_done) begin
-                        pending_frame_done <= 1'b0;
-                        if (pending_frame_ok) begin
-                            ready_bank            <= write_bank;
-                            write_bank            <= pick_free_bank(write_bank,
-                                                                    lock_read_bank ? ready_bank : locked_bank);
-                            src_frame_valid       <= 1'b1;
-                            frame_published_pulse <= 1'b1;
+                    else if (frame_done_pulse_ui) begin
+                        frame_ack <= ~frame_ack;
+                        strips_done <= 0;
+                        strip_sequence_error <= 0;
+                        if (f_ok_ff2 && !strip_sequence_error && (strips_done == TILES_Y)) begin
+                            ready_bank <= write_bank;
+                            write_bank <= pick_free_bank(write_bank,
+                                lock_read_bank ? ready_bank : locked_bank, udp_locked_bank);
+                            src_frame_valid       <= 1;
+                            frame_published_pulse <= 1;
                         end
                     end
                 end
@@ -360,7 +343,7 @@ module cam_tile_capture #(
                     // 1-cycle BRAM read latency for strip_rd_data
                     fl_state <= FL_WAIT_GNT;
                     wr_req   <= 1'b1;
-                    wr_addr  <= bank_base_fn(write_bank) + {10'd0, fl_ty, fl_tx, fl_r, 3'b000};
+                    wr_addr  <= bank_base_fn(write_bank) + {8'd0, fl_ty, fl_tx, fl_r, 3'b000};
                 end
 
                 FL_WAIT_GNT: begin
@@ -380,9 +363,7 @@ module cam_tile_capture #(
                         end
                         else begin
                             fl_r          <= fl_r + 1'b1;
-                            strip_rd_addr <= {fl_strip_bank, 9'd0} +
-                                             ({4'd0, fl_tx} * 10'd8) +
-                                             {7'd0, fl_r + 3'd1};
+                            strip_rd_addr <= {fl_strip_bank, fl_tx, fl_r + 3'd1};
                             fl_state      <= FL_NEXT_PREF;
                         end
                     end
@@ -394,7 +375,7 @@ module cam_tile_capture #(
                 end
 
                 FL_NEXT_ROW: begin
-                    wr_addr  <= bank_base_fn(write_bank) + {10'd0, fl_ty, fl_tx, fl_r, 3'b000};
+                    wr_addr  <= bank_base_fn(write_bank) + {8'd0, fl_ty, fl_tx, fl_r, 3'b000};
                     wr_data  <= strip_rd_data;
                     wr_valid <= 1'b1;
                     fl_state <= FL_SEND_BEAT;
@@ -403,14 +384,14 @@ module cam_tile_capture #(
                 FL_WAIT_DONE: begin
                     if (wr_done_burst) begin
                         if (fl_tx == (TILES_X - 1)) begin
-                            ui_flush_busy_reg <= 1'b0;
+                            strip_ack         <= ~strip_ack;
+                            strips_done       <= strips_done + 1'b1;
                             fl_state          <= FL_IDLE;
                         end
                         else begin
                             fl_tx         <= fl_tx + 1'b1;
                             fl_r          <= 3'd0;
-                            strip_rd_addr <= {fl_strip_bank, 9'd0} +
-                                             ({4'd0, fl_tx + 6'd1} * 10'd8);
+                            strip_rd_addr <= {fl_strip_bank, fl_tx + 7'd1, 3'd0};
                             fl_state      <= FL_PREFETCH;
                         end
                     end

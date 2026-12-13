@@ -7,21 +7,21 @@
 //              legacy "SZ" commands into Q11.12 affine parameters via scale_divider,
 //              and triggers HDMI bank flip and UDP TX readout.
 module warp_scheduler #(
-    parameter integer SRC_W       = 640,
-    parameter integer SRC_H       = 480,
+    parameter integer SRC_W       = 1280,
+    parameter integer SRC_H       = 720,
     parameter integer HDMI_W      = 1024,
     parameter integer HDMI_H      = 768,
-    parameter [11:0]  DEFAULT_UDP_W = 12'd640,
-    parameter [11:0]  DEFAULT_UDP_H = 12'd480,
+    parameter [11:0]  DEFAULT_UDP_W = 12'd1280,
+    parameter [11:0]  DEFAULT_UDP_H = 12'd720,
     parameter integer ADDR_WIDTH  = 28,
-    parameter [ADDR_WIDTH-1:0] HDMI_BANK0_BASE = 28'h020_0000,
-    parameter [ADDR_WIDTH-1:0] HDMI_BANK1_BASE = 28'h030_0000,
-    parameter [ADDR_WIDTH-1:0] UDP_DST_BASE    = 28'h040_0000
+    parameter [ADDR_WIDTH-1:0] HDMI_BANK0_BASE = 28'h040_0000,
+    parameter [ADDR_WIDTH-1:0] HDMI_BANK1_BASE = 28'h050_0000,
+    parameter [ADDR_WIDTH-1:0] UDP_DST_BASE    = 28'h060_0000
 ) (
     input  wire                  clk,
     input  wire                  rst_n,
 
-    // Source triple-buffer status (from cam_tile_capture)
+    // Source four-bank status (from cam_tile_capture)
     input  wire                  src_frame_valid,
     input  wire [1:0]            src_ready_bank,
     input  wire                  src_frame_published,
@@ -56,6 +56,11 @@ module warp_scheduler #(
     output reg  [11:0]           udp_active_w,
     output reg  [11:0]           udp_active_h,
     output reg                   udp_active_fmt_565,
+
+    // Direct reads pin a source independently of the transform engine.
+    output wire [1:0]            udp_locked_bank,
+    output reg                   udp_active_native,
+    output reg [ADDR_WIDTH-1:0]  udp_active_base,
 
     // warp_engine interface
     output reg                   warp_start,
@@ -123,6 +128,25 @@ module warp_scheduler #(
     reg       hdmi_write_bank;
     reg       udp_pipeline_busy;
     reg       lock_wait;
+    reg       prefer_udp;
+    reg [1:0] held_native_bank;
+    // One complete frame may wait while the other buffer is being sent.
+    reg       render_ready, render_bank, render_fmt;
+    reg [11:0] render_w, render_h;
+    wire [ADDR_WIDTH-1:0] render_base = UDP_DST_BASE + (render_bank ? 28'h020_0000 : 28'd0);
+    wire identity = (udp_w == SRC_W) && (udp_h == SRC_H) &&
+                    (udp_a == 24'sd4096) && (udp_d == 24'sd4096) &&
+                    (udp_b == 0) && (udp_c == 0) &&
+                    (udp_cx == DEF_CX_Q4) && (udp_cy == DEF_CY_Q4);
+    wire issue_udp = src_frame_valid && !src_frame_published && udp_dirty && udp_transfer_flag &&
+                     !render_ready && !af_update_pulse && !sz_div_active && !sz_update_pulse;
+    wire take_native = issue_udp && identity && !udp_pipeline_busy &&
+                       (state != SCH_RUN_UDP) && (state != SCH_LOCK_U);
+    // Include the transfer cycle itself, even if a new source is published
+    // on exactly that edge and the previous ready bank becomes recyclable.
+    assign udp_locked_bank = take_native ? src_ready_bank : held_native_bank;
+    wire hdmi_allowed = hdmi_dirty && (hdmi_published_bank == hdmi_displayed_bank);
+    wire want_render = issue_udp && !identity;
 
     wire [11:0] sz_hdmi_w = (sz_pending_w > HDMI_W[11:0]) ? HDMI_W[11:0] : sz_pending_w;
     wire [11:0] sz_hdmi_h = (sz_pending_h > HDMI_H[11:0]) ? HDMI_H[11:0] : sz_pending_h;
@@ -130,6 +154,15 @@ module warp_scheduler #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            prefer_udp          <= 1'b0;
+            held_native_bank    <= 2'd3;
+            udp_active_native   <= 1'b0;
+            udp_active_base     <= UDP_DST_BASE;
+            render_bank         <= 1'b0;
+            render_ready        <= 1'b0;
+            render_w            <= 12'd0;
+            render_h            <= 12'd0;
+            render_fmt          <= 1'b0;
             state               <= SCH_IDLE;
             lock_read_bank      <= 1'b0;
             hdmi_published_bank <= 1'b0;
@@ -158,7 +191,7 @@ module warp_scheduler #(
             hdmi_a  <= 24'sd4096; hdmi_b <= 24'sd0; hdmi_c <= 24'sd0; hdmi_d <= 24'sd4096;
             hdmi_cx <= DEF_CX_Q4; hdmi_cy <= DEF_CY_Q4;
 
-            udp_w   <= DEFAULT_UDP_W; udp_h <= DEFAULT_UDP_H; udp_fmt_565 <= 1'b0;
+            udp_w   <= DEFAULT_UDP_W; udp_h <= DEFAULT_UDP_H; udp_fmt_565 <= 1'b1;
             udp_a   <= 24'sd4096; udp_b <= 24'sd0; udp_c <= 24'sd0; udp_d <= 24'sd4096;
             udp_cx  <= DEF_CX_Q4; udp_cy <= DEF_CY_Q4;
 
@@ -179,10 +212,6 @@ module warp_scheduler #(
             warp_start     <= 1'b0;
             div_start      <= 1'b0;
 
-            if (src_frame_published) begin
-                hdmi_dirty <= 1'b1;
-                udp_dirty  <= 1'b1;
-            end
 
             if (frame_sent_pulse)
                 udp_pipeline_busy <= 1'b0;
@@ -199,7 +228,6 @@ module warp_scheduler #(
                     udp_d       <= af_d_q;
                     udp_cx      <= af_cx_q;
                     udp_cy      <= af_cy_q;
-                    udp_dirty   <= 1'b1;
                 end
                 if (af_target_mask[1]) begin
                     hdmi_a     <= af_a_q;
@@ -208,7 +236,6 @@ module warp_scheduler #(
                     hdmi_d     <= af_d_q;
                     hdmi_cx    <= af_cx_q;
                     hdmi_cy    <= af_cy_q;
-                    hdmi_dirty <= 1'b1;
                 end
             end
 
@@ -232,6 +259,7 @@ module warp_scheduler #(
                 end
                 else begin
                     sz_div_active <= 1'b0;
+                    udp_fmt_565   <= 1'b0; // Legacy SZ clients expect ZRGB.
                     udp_w         <= sz_pending_w;
                     udp_h         <= sz_pending_h;
                     udp_a         <= $signed(sz_step_x);
@@ -240,7 +268,7 @@ module warp_scheduler #(
                     udp_d         <= $signed(div_q);
                     udp_cx        <= DEF_CX_Q4;
                     udp_cy        <= DEF_CY_Q4;
-                    udp_dirty     <= 1'b1;
+
 
                     // Also update HDMI if size fits inside HDMI viewport
                     if ((sz_pending_w <= HDMI_W[11:0]) && (sz_pending_h <= HDMI_H[11:0])) begin
@@ -250,21 +278,48 @@ module warp_scheduler #(
                         hdmi_d     <= $signed(div_q);
                         hdmi_cx    <= DEF_CX_Q4;
                         hdmi_cy    <= DEF_CY_Q4;
-                        hdmi_dirty <= 1'b1;
                     end
                 end
             end
 
+            // Only the descriptor of a finished frame can cross to the TX
+            // clock. Keep its geometry and format frozen until frame_sent.
+            if (take_native || (render_ready && !udp_pipeline_busy && udp_transfer_flag)) begin
+                udp_read_start         <= 1'b1;
+                udp_frame_ready_toggle <= ~udp_frame_ready_toggle;
+                udp_pipeline_busy      <= 1'b1;
+                udp_active_native      <= take_native;
+                if (take_native) begin
+                    held_native_bank    <= src_ready_bank;
+                    udp_active_base     <= {6'd0, src_ready_bank, 20'd0};
+                    udp_active_w        <= udp_w;
+                    udp_active_h        <= udp_h;
+                    udp_active_fmt_565  <= udp_fmt_565;
+                    udp_dirty           <= 1'b0;
+                end else begin
+                    udp_active_base     <= render_base;
+                    udp_active_w        <= render_w;
+                    udp_active_h        <= render_h;
+                    udp_active_fmt_565  <= render_fmt;
+                    render_ready        <= 1'b0;
+                    render_bank         <= ~render_bank;
+                end
+            end
+            if (!udp_transfer_flag)
+                render_ready <= 1'b0;
+
             case (state)
                 SCH_IDLE: begin
                     if (src_frame_valid) begin
-                        if (hdmi_dirty) begin
+                        if (hdmi_allowed && !(want_render && prefer_udp)) begin
+                            prefer_udp <= 1'b1;
                             lock_read_bank  <= 1'b1;
                             hdmi_write_bank <= ~hdmi_displayed_bank;
                             lock_wait       <= 1'b1;
                             state           <= SCH_LOCK_H;
                         end
-                        else if (udp_dirty && udp_transfer_flag && !udp_pipeline_busy) begin
+                        else if (want_render) begin
+                            prefer_udp <= 1'b0;
                             lock_read_bank <= 1'b1;
                             lock_wait      <= 1'b1;
                             state          <= SCH_LOCK_U;
@@ -310,7 +365,7 @@ module warp_scheduler #(
                     else begin
                         warp_src_bank      <= locked_read_bank;
                         warp_dst_rgb565    <= 1'b0;
-                        warp_dst_base      <= UDP_DST_BASE;
+                        warp_dst_base      <= render_base;
                         warp_dst_stride    <= {1'b0, udp_row_beats, 3'b000};
                         warp_out_w         <= udp_w;
                         warp_out_h         <= udp_h;
@@ -320,10 +375,9 @@ module warp_scheduler #(
                         warp_d_q           <= udp_d;
                         warp_cx_q          <= udp_cx;
                         warp_cy_q          <= udp_cy;
-                        udp_active_w       <= udp_w;
-                        udp_active_h       <= udp_h;
-                        udp_active_fmt_565 <= udp_fmt_565;
-                        udp_pipeline_busy  <= 1'b1;
+                        render_w           <= udp_w;
+                        render_h           <= udp_h;
+                        render_fmt         <= udp_fmt_565;
                         warp_start         <= 1'b1;
                         udp_dirty          <= 1'b0;
                         state              <= SCH_RUN_UDP;
@@ -332,14 +386,19 @@ module warp_scheduler #(
 
                 SCH_RUN_UDP: begin
                     if (warp_done) begin
-                        udp_read_start         <= 1'b1;
-                        udp_frame_ready_toggle <= ~udp_frame_ready_toggle;
+                        render_ready           <= udp_transfer_flag;
                         state                  <= SCH_IDLE;
                     end
                 end
 
                 default: state <= SCH_IDLE;
             endcase
+            // Apply command changes on incoming frames. A burst of slider
+            // events must not enqueue multiple copies of the same image.
+            if (src_frame_published) begin
+                hdmi_dirty <= 1'b1;
+                udp_dirty  <= 1'b1;
+            end
         end
     end
 

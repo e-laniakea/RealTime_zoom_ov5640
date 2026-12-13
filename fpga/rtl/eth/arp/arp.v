@@ -3,6 +3,7 @@
 
 module arp(
     input                rst_n      , //复位信号，低电平有效
+    input wire           byte_ce    , // Advance once per GMII byte
     //GMII接口
     input                gmii_rx_clk, //GMII接收数据时钟
     input                gmii_rx_dv , //GMII输入数据有效信号
@@ -55,6 +56,7 @@ arp_rx
    u_arp_rx(
     .clk             (gmii_rx_clk),
     .rst_n           (rst_n),
+    .byte_ce         (byte_ce),
 
     .gmii_rx_dv      (gmii_rx_dv),
     .gmii_rxd        (gmii_rxd  ),
@@ -75,6 +77,7 @@ arp_tx
    u_arp_tx(
     .clk             (gmii_tx_clk),
     .rst_n           (rst_n),
+    .byte_ce         (byte_ce),
 
     .arp_tx_en       (arp_tx_en ),
     .arp_tx_type     (arp_tx_type),
@@ -93,6 +96,7 @@ arp_tx
 crc32_d8   u_crc32_d8(
     .clk             (gmii_tx_clk),                      
     .rst_n           (rst_n      ),                          
+    .byte_ce         (byte_ce),
     .data            (crc_d8     ),            
     .crc_en          (crc_en     ),                          
     .crc_clr         (crc_clr    ),                         
